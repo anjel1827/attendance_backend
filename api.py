@@ -151,8 +151,8 @@ with database() as db:
             student TEXT NOT NULL REFERENCES students(id), detected_at TEXT NOT NULL,
             PRIMARY KEY(device,event_id)
         );
-        CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, cutoff TEXT NOT NULL);
-        INSERT OR IGNORE INTO settings(id,cutoff) VALUES(1,'08:00');
+        CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY,
+            lesson_grace_minutes INTEGER NOT NULL DEFAULT 10 CHECK(lesson_grace_minutes BETWEEN 0 AND 180));
     """)
     migrations = (
         ("accounts", "subjects", "TEXT NOT NULL DEFAULT ''"),
@@ -172,6 +172,12 @@ with database() as db:
     for table, column, definition in migrations:
         if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    # Older databases contain a required cutoff column. Retain that column for
+    # compatibility, but do not use it to classify attendance.
+    if "cutoff" in {row["name"] for row in db.execute("PRAGMA table_info(settings)")}:
+        db.execute("INSERT OR IGNORE INTO settings(id,cutoff,lesson_grace_minutes) VALUES(1,?,?)", ("", DEFAULT_LESSON_GRACE_MINUTES))
+    else:
+        db.execute("INSERT OR IGNORE INTO settings(id,lesson_grace_minutes) VALUES(1,?)", (DEFAULT_LESSON_GRACE_MINUTES,))
     password = os.environ.get("LIVETRACE_ADMIN_PASSWORD")
     if password:
         if len(password) < 10:
@@ -703,7 +709,8 @@ WITH ranked_lesson_arrivals AS (
     SELECT student,day,arrival,status FROM ranked_lesson_arrivals WHERE position=1
 ), ranked_gate_records AS (
     SELECT a.student,coalesce(school_day(gate_instant(a.day,a.arrival)),a.day) AS day,
-           gate_instant(a.day,a.arrival) AS arrival,a.status,
+           gate_instant(a.day,a.arrival) AS arrival,
+           CASE WHEN a.status='Late' THEN CASE WHEN a.arrival IS NOT NULL THEN 'Present' END ELSE a.status END AS status,
            row_number() OVER (PARTITION BY a.student,coalesce(school_day(gate_instant(a.day,a.arrival)),a.day)
                               ORDER BY CASE WHEN a.arrival IS NOT NULL AND a.status IN ('Present','Late') THEN 0 ELSE 1 END,
                               gate_instant(a.day,a.arrival),a.day) AS position
@@ -711,18 +718,12 @@ WITH ranked_lesson_arrivals AS (
 ), gate_records AS (
     SELECT student,day,arrival,status FROM ranked_gate_records WHERE position=1
 ), daily_attendance AS (
+    SELECT l.student,l.day,l.arrival,l.status FROM lesson_arrivals l
+    UNION ALL
     SELECT a.student,a.day,a.arrival,a.status FROM gate_records a
     WHERE NOT EXISTS (
         SELECT 1 FROM lesson_arrivals l
-        WHERE l.student=a.student AND l.day=a.day
-          AND (a.arrival IS NULL OR coalesce(a.status,'') NOT IN ('Present','Late'))
-    )
-    UNION ALL
-    SELECT l.student,l.day,l.arrival,l.status FROM lesson_arrivals l
-    WHERE NOT EXISTS (
-        SELECT 1 FROM gate_records a
         WHERE a.student=l.student AND a.day=l.day
-          AND a.arrival IS NOT NULL AND a.status IN ('Present','Late')
     )
 )
 """
@@ -736,7 +737,7 @@ def dashboard(request: Request, day: date | None = None):
     day_text = day.isoformat()
     with database() as db:
         db.execute("BEGIN")
-        policy = db.execute("SELECT cutoff,lesson_grace_minutes FROM settings WHERE id=1").fetchone()
+        policy = db.execute("SELECT lesson_grace_minutes FROM settings WHERE id=1").fetchone()
         students = [] if role=='teacher' else db.execute(DAILY_ATTENDANCE_CTE + """
             SELECT s.id,s.name,s.grade,s.guardian,s.active,a.arrival,a.status
             FROM students s LEFT JOIN daily_attendance a ON s.id=a.student AND a.day=?
@@ -766,22 +767,18 @@ def dashboard(request: Request, day: date | None = None):
     missing = "Absent" if day < current.date() or (day == current.date() and current.time() >= time(15)) else "Pending"
     rows = [{**dict(s), "guardian": s["guardian"] if role == "admin" else None,
              "status": s["status"] or missing} for s in students]
-    return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "cutoff": policy["cutoff"], "lesson_grace_minutes": policy["lesson_grace_minutes"], "school_timezone": SCHOOL_TIMEZONE.key, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
+    return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "lesson_grace_minutes": policy["lesson_grace_minutes"], "school_timezone": SCHOOL_TIMEZONE.key, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
 
 
-class Cutoff(BaseModel):
-    cutoff: time
-    lesson_grace_minutes: int | None = Field(default=None, ge=0, le=180)
+class AttendancePolicy(BaseModel):
+    lesson_grace_minutes: int = Field(ge=0, le=180)
 
 
 @app.put("/api/settings")
-def settings(data: Cutoff, request: Request):
+def settings(data: AttendancePolicy, request: Request):
     account(request, True)
-    if data.cutoff.tzinfo or data.cutoff >= time(15):
-        raise HTTPException(400, "Choose a local time before 15:00.")
     with database() as db:
-        db.execute("UPDATE settings SET cutoff=?,lesson_grace_minutes=coalesce(?,lesson_grace_minutes) WHERE id=1",
-                   (data.cutoff.strftime("%H:%M"), data.lesson_grace_minutes))
+        db.execute("UPDATE settings SET lesson_grace_minutes=? WHERE id=1", (data.lesson_grace_minutes,))
     return {}
 
 
@@ -824,8 +821,7 @@ def record(student_id, grade=None):
                              (student_id, grade, grade)).fetchone()
         if not student:
             raise HTTPException(404, "Active student not found.")
-        cutoff = time.fromisoformat(db.execute("SELECT cutoff FROM settings WHERE id=1").fetchone()[0])
-        status = "Late" if current.time() > cutoff else "Present"
+        status = "Present"
         inserted = db.execute("INSERT OR IGNORE INTO attendance VALUES(?,?,?,?)",
                               (student_id, current.date().isoformat(), utc_iso(current), status)).rowcount
     return {"message": f"{student['name']} · {status}" if inserted else f"{student['name']} already recorded today."}

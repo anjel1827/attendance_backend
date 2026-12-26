@@ -1,5 +1,6 @@
 import os
 import importlib.util
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -38,7 +39,7 @@ class DeviceApiTests(unittest.TestCase):
         vector = np.zeros(512, dtype=np.float32)
         vector[0] = 1
         with api.database() as db:
-            db.execute("UPDATE settings SET cutoff='08:00',lesson_grace_minutes=10 WHERE id=1")
+            db.execute("UPDATE settings SET lesson_grace_minutes=10 WHERE id=1")
             for table in ('device_attendance_events', 'lesson_roster', 'lessons', 'camera_devices', 'attendance', 'vectors', 'photos', 'students'):
                 db.execute(f'DELETE FROM {table}')
             db.executemany('INSERT INTO students VALUES(?,?,?,?,?,1)', [
@@ -168,15 +169,21 @@ class DeviceApiTests(unittest.TestCase):
             db.execute('INSERT INTO attendance VALUES(?,?,?,?)', ('s1',day,'08:30:00','Late'))
         dashboard = client.get('/api/dashboard',params={'day':day}).json()
         row = next(row for row in dashboard['rows'] if row['id']=='s1')
-        self.assertEqual((row['arrival'],row['status']), (self.api.utc_iso(day+'T08:30:00'),'Late'))
-        self.assertEqual(dashboard['history'], [{'day':day,'status':'Late','count':1}])
+        self.assertEqual((row['arrival'],row['status']), (self.api.utc_iso(detected),'Present'))
+        self.assertEqual(dashboard['history'], [{'day':day,'status':'Present','count':1}])
         self.assertEqual(len(dashboard['activity']),1)
+        # A daily-only manual check-in has no session opening time and must not be late.
+        with patch.object(self.api,'utc_now',return_value=detected):
+            self.assertIn('Present',client.post('/api/manual/s3').json()['message'])
+        dashboard=client.get('/api/dashboard',params={'day':day}).json()
+        self.assertEqual(next(row for row in dashboard['rows'] if row['id']=='s3')['status'],'Present')
+        self.assertNotIn('cutoff',dashboard)
 
     def test_grace_setting_snapshot_late_and_school_midnight(self):
         api,client=self.api,self.client
         self.assertEqual(client.post('/api/login',json={'username':'admin','password':'test-admin-password'}).status_code,200)
-        self.assertEqual(client.put('/api/settings',json={'cutoff':'08:00','lesson_grace_minutes':-1}).status_code,422)
-        self.assertEqual(client.put('/api/settings',json={'cutoff':'08:00','lesson_grace_minutes':3}).status_code,200)
+        self.assertEqual(client.put('/api/settings',json={'lesson_grace_minutes':-1}).status_code,422)
+        self.assertEqual(client.put('/api/settings',json={'lesson_grace_minutes':3}).status_code,200)
         opened=datetime(2025,12,25,21,58,tzinfo=timezone.utc)
         with patch.object(api,'utc_now',return_value=opened):
             created=client.post('/api/lessons',json={'title':'Midnight lesson','grade':'B'})
@@ -185,7 +192,7 @@ class DeviceApiTests(unittest.TestCase):
         with api.database() as db:
             db.execute('INSERT INTO camera_devices(name,grade,secret_hash) VALUES(?,?,?)',('Pi B','B',api.token_hash('b'*43)))
         headers={'Authorization':'Bearer '+'b'*43}
-        self.assertEqual(client.put('/api/settings',json={'cutoff':'08:00','lesson_grace_minutes':0}).status_code,200)
+        self.assertEqual(client.put('/api/settings',json={'lesson_grace_minutes':0}).status_code,200)
         lesson=client.get('/api/device/lesson',headers=headers).json()['lesson']
         self.assertEqual(lesson['grace_minutes'],3)
         self.assertEqual(lesson['opened'],api.utc_iso(opened))
@@ -206,6 +213,10 @@ class DeviceApiTests(unittest.TestCase):
         dashboard=client.get('/api/dashboard',params={'day':'2025-12-26'}).json()
         daily=next(s for s in dashboard['rows'] if s['id']=='s2')
         self.assertEqual((daily['status'],daily['arrival']),('Late',api.utc_iso(late)))
+        with api.database() as db:
+            db.execute('INSERT INTO attendance VALUES(?,?,?,?)', ('s2','2025-12-26','01:00:00','Present'))
+        daily=next(s for s in client.get('/api/dashboard',params={'day':'2025-12-26'}).json()['rows'] if s['id']=='s2')
+        self.assertEqual((daily['status'],daily['arrival']),('Late',api.utc_iso(late)))
         self.assertEqual(dashboard['lesson_grace_minutes'],0)
         # An older event replayed after the late event must preserve the first actual arrival.
         payload.update(event_id='earlier-event',detected_at=(opened+timedelta(minutes=3)).isoformat())
@@ -219,6 +230,27 @@ class DeviceApiTests(unittest.TestCase):
 
 
 class AdminConfigTests(unittest.TestCase):
+    def test_existing_cutoff_database_migrates_to_session_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database=str(Path(directory)/'legacy.db')
+            with sqlite3.connect(database) as db:
+                db.execute('CREATE TABLE settings(id INTEGER PRIMARY KEY, cutoff TEXT NOT NULL)')
+                db.execute("INSERT INTO settings VALUES(1,'06:30')")
+            db.close()
+            with patch.dict(os.environ, {'LIVETRACE_DB':database,'LIVETRACE_ADMIN_EMAIL':'admin',
+                                         'LIVETRACE_ADMIN_PASSWORD':'test-legacy-password','LIVETRACE_PUBLIC_ORIGIN':''}):
+                spec=importlib.util.spec_from_file_location('legacy_policy_backend',Path(__file__).with_name('api.py'))
+                backend=importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(backend)
+                with TestClient(backend.app) as client:
+                    self.assertEqual(client.post('/api/login',json={'username':'admin','password':'test-legacy-password'}).status_code,200)
+                    settings=client.get('/api/dashboard').json()
+                    self.assertNotIn('cutoff',settings)
+                    self.assertEqual(settings['lesson_grace_minutes'],10)
+                    self.assertEqual(client.put('/api/settings',json={'lesson_grace_minutes':15}).status_code,200)
+                with backend.database() as db:
+                    self.assertEqual(tuple(db.execute('SELECT cutoff,lesson_grace_minutes FROM settings').fetchone()),('06:30',15))
+
     def test_temporary_http_origin_requires_explicit_opt_in(self):
         with tempfile.TemporaryDirectory() as directory:
             origin = 'http://192.0.2.10'
