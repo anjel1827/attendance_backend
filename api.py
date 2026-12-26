@@ -229,11 +229,35 @@ def change_scope(db, role, raw_scope):
     scope = raw_scope.strip()
     if role == "teacher" and not scope:
         raise HTTPException(400, "Enter the teacher's exact class or grade.")
-    if role == "student" and not db.execute(
-        "SELECT 1 FROM students WHERE id=? AND active=1", (scope,)
+    if role in {"student", "parent"} and not db.execute(
+        "SELECT 1 FROM students WHERE id=? AND active=1 AND grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27')", (scope,)
     ).fetchone():
-        raise HTTPException(400, "Enter an active student ID.")
-    return scope if role in {"teacher", "student"} else ""
+        raise HTTPException(400, "Select an active student.")
+    return scope if role in {"teacher", "student", "parent"} else ""
+
+
+def parent_target(db, student_id, email):
+    student_id = change_scope(db, "parent", student_id)
+    child = db.execute("SELECT id,name,grade,guardian FROM students WHERE id=?", (student_id,)).fetchone()
+    if child["guardian"] and child["guardian"] != email:
+        raise HTTPException(409, "This student already has a different parent account. Update the student's parent assignment first.")
+    return child
+
+
+def assign_parent(db, student_id, email):
+    child = parent_target(db, student_id, email)
+    db.execute("UPDATE students SET guardian=NULL WHERE guardian=? AND id<>?", (email, child["id"]))
+    db.execute("UPDATE students SET guardian=? WHERE id=?", (email, child["id"]))
+    return child["id"]
+
+
+def validate_guardian_assignment(db, guardian, student_id):
+    if not guardian:
+        return
+    if not db.execute("SELECT 1 FROM accounts WHERE username=? AND role='parent'", (guardian,)).fetchone():
+        raise HTTPException(400, "Parent account not found.")
+    if db.execute("SELECT 1 FROM students WHERE guardian=? AND id<>?", (guardian, student_id)).fetchone():
+        raise HTTPException(409, "This parent is already linked to another student. Use Accounts to change the linked student.")
 
 
 def normalize_subjects(role, raw, required=True):
@@ -257,9 +281,15 @@ def teacher_subjects(username):
 def accounts(request: Request):
     account(request, True)
     with database() as db:
-        return [{**dict(row), "protected": row["username"] == PRIMARY_ADMIN} for row in db.execute(
+        result = [{**dict(row), "protected": row["username"] == PRIMARY_ADMIN} for row in db.execute(
             "SELECT username,role,scope,subjects,enabled FROM accounts ORDER BY role,username"
         )]
+        for user in result:
+            if user["role"] == "parent":
+                children = [dict(row) for row in db.execute("SELECT id,name,grade,active FROM students WHERE guardian=? ORDER BY name", (user["username"],))]
+                user["linked_students"] = children
+                user["scope"] = children[0]["id"] if len(children) == 1 and children[0]["active"] else ""
+        return result
 
 
 class AccessUpdate(BaseModel):
@@ -280,7 +310,17 @@ def update_access(username: str, data: AccessUpdate, request: Request):
         if username == PRIMARY_ADMIN or username == operator:
             raise HTTPException(403, "The primary administrator and your own account are protected.")
         role = data.role or user["role"]
-        scope = change_scope(db, role, data.scope) if data.enabled or role != user["role"] else user["scope"]
+        if role == "parent":
+            if data.scope.strip():
+                scope = assign_parent(db, data.scope, username)
+            elif not data.enabled and role == user["role"]:
+                scope = user["scope"]
+            else:
+                raise HTTPException(400, "Select the student this parent can access.")
+        else:
+            scope = change_scope(db, role, data.scope) if data.enabled or role != user["role"] else user["scope"]
+            if user["role"] == "parent":
+                db.execute("UPDATE students SET guardian=NULL WHERE guardian=?", (username,))
         raw_subjects = data.subjects if data.subjects is not None else user["subjects"]
         subjects = normalize_subjects(role,raw_subjects,required=data.enabled)
         db.execute("UPDATE accounts SET enabled=?,role=?,scope=?,subjects=? WHERE username=?",
@@ -321,6 +361,7 @@ class InvitationRequest(BaseModel):
     role: Literal["manager", "teacher", "student", "parent"] = "parent"
     subjects: str = Field(default="",max_length=400)
     scope: str = Field(default="", max_length=100)
+    delivery: Literal["email", "link"] = "email"
 
 
 class Activation(Login):
@@ -352,9 +393,10 @@ def send_email(email, subject, body):
         raise HTTPException(502, "The email provider could not send the invitation.")
 
 
-def send_invitation(email, token):
+def send_invitation(email, token, student_name=None):
+    context = f"Parent account for {student_name}.\n" if student_name else ""
     send_email(email, "Your Live Trace invitation",
-               f"Activate your Live Trace account: {PUBLIC_ORIGIN}/#invite={token}\n"
+               context + f"Activate your Live Trace account: {PUBLIC_ORIGIN}/#invite={token}\n"
                "This invitation expires in 24 hours and is valid once.")
 
 
@@ -412,6 +454,8 @@ def invite(data: InvitationRequest, request: Request):
     email = data.email.strip().lower()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(400, "Enter a valid email address.")
+    if not PUBLIC_ORIGIN:
+        raise HTTPException(503, "Configure the public URL before creating invitations.")
     token = secrets.token_urlsafe(32)
     expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
     with database() as db:
@@ -419,12 +463,20 @@ def invite(data: InvitationRequest, request: Request):
         if db.execute("SELECT 1 FROM accounts WHERE username=?", (email,)).fetchone():
             raise HTTPException(409, "This email already has an account.")
         db.execute("DELETE FROM invitations WHERE email=? AND used IS NULL", (email,))
-        scope = change_scope(db, data.role, data.scope)
+        child = parent_target(db, data.scope, email) if data.role == "parent" else None
+        scope = child["id"] if child else change_scope(db, data.role, data.scope)
+        if child and db.execute("""
+            SELECT 1 FROM invitations WHERE role='parent' AND scope=? AND email<>?
+            AND used IS NULL AND expires>? LIMIT 1
+        """, (scope, email, utc_iso(utc_now()))).fetchone():
+            raise HTTPException(409, "This student already has a pending parent invitation.")
         subjects=normalize_subjects(data.role,data.subjects)
         db.execute("INSERT INTO invitations(token_hash,email,expires,role,scope,subjects) VALUES(?,?,?,?,?,?)",
                    (token_hash(token),email,expires,data.role,scope,subjects))
+    if data.delivery == "link":
+        return {"expires":expires, "email":email, "invite_url":f"{PUBLIC_ORIGIN}/#invite={token}"}
     try:
-        send_invitation(email, token)
+        send_invitation(email, token, child["name"] if child else None)
     except HTTPException:
         with database() as db:
             db.execute("DELETE FROM invitations WHERE token_hash=? AND used IS NULL", (token_hash(token),))
@@ -501,12 +553,16 @@ def activation_info(data: InvitationLookup):
     now=datetime.now(timezone.utc).isoformat()
     with database() as db:
         invitation=db.execute("""
-            SELECT email,role FROM invitations
+            SELECT email,role,scope FROM invitations
             WHERE token_hash=? AND expires>? AND used IS NULL
         """,(token_hash(data.token),now)).fetchone()
-    if not invitation:
-        raise HTTPException(400,"Invitation invalid, expired, or already used.")
-    return dict(invitation)
+        if not invitation:
+            raise HTTPException(400,"Invitation invalid, expired, or already used.")
+        result = {"email": invitation["email"], "role": invitation["role"]}
+        if invitation["role"] == "parent":
+            child = parent_target(db, invitation["scope"], invitation["email"])
+            result["student_name"] = child["name"]
+        return result
 
 
 @app.post("/api/activate")
@@ -530,6 +586,8 @@ def activate(data: Activation):
             subjects=normalize_subjects(invitation["role"],invitation["subjects"])
             db.execute("INSERT INTO accounts(username,password,role,scope,subjects) VALUES(?,?,?,?,?)",
                        (email,password,invitation["role"],scope,subjects))
+            if invitation["role"] == "parent":
+                assign_parent(db, scope, email)
         except sqlite3.IntegrityError:
             raise HTTPException(409, "This email already has an account.")
     return {}
@@ -657,8 +715,8 @@ def register(request: Request, id: str = Form(), name: str = Form(), grade: str 
     images, vectors = process_photos(photos)
     try:
         with database() as db:
-            if guardian and not db.execute("SELECT 1 FROM accounts WHERE username=? AND role='parent'", (guardian,)).fetchone():
-                raise HTTPException(400, "Create the parent account first.")
+            db.execute("BEGIN IMMEDIATE")
+            validate_guardian_assignment(db, guardian, id)
             db.execute("INSERT INTO students VALUES(?,?,?,?,?,1)", (id, name, grade, guardian or None, school_now().date().isoformat()))
             save_photos(db, id, images, vectors)
     except sqlite3.IntegrityError:
@@ -679,8 +737,8 @@ def edit_student(student_id: str, data: StudentUpdate, request: Request):
     if not data.name.strip():
         raise HTTPException(400, "Enter a student name.")
     with database() as db:
-        if guardian and not db.execute("SELECT 1 FROM accounts WHERE username=? AND role='parent'", (guardian,)).fetchone():
-            raise HTTPException(400, "Parent account not found.")
+        db.execute("BEGIN IMMEDIATE")
+        validate_guardian_assignment(db, guardian, student_id)
         if not db.execute("UPDATE students SET name=?,grade=?,guardian=? WHERE id=? AND active=1",
                           (data.name.strip(), data.grade, guardian or None, student_id)).rowcount:
             raise HTTPException(404, "Student not found.")
@@ -738,6 +796,10 @@ def dashboard(request: Request, day: date | None = None):
     with database() as db:
         db.execute("BEGIN")
         policy = db.execute("SELECT lesson_grace_minutes FROM settings WHERE id=1").fetchone()
+        children = [dict(row) for row in db.execute("""
+            SELECT id,name,grade FROM students WHERE guardian=? AND active=1
+            AND grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27') ORDER BY name
+        """, (username,))] if role == "parent" else []
         students = [] if role=='teacher' else db.execute(DAILY_ATTENDANCE_CTE + """
             SELECT s.id,s.name,s.grade,s.guardian,s.active,a.arrival,a.status
             FROM students s LEFT JOIN daily_attendance a ON s.id=a.student AND a.day=?
@@ -767,7 +829,7 @@ def dashboard(request: Request, day: date | None = None):
     missing = "Absent" if day < current.date() or (day == current.date() and current.time() >= time(15)) else "Pending"
     rows = [{**dict(s), "guardian": s["guardian"] if role == "admin" else None,
              "status": s["status"] or missing} for s in students]
-    return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "lesson_grace_minutes": policy["lesson_grace_minutes"], "school_timezone": SCHOOL_TIMEZONE.key, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
+    return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "lesson_grace_minutes": policy["lesson_grace_minutes"], "school_timezone": SCHOOL_TIMEZONE.key, "linked_students": children, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
 
 
 class AttendancePolicy(BaseModel):

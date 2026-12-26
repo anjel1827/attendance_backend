@@ -40,8 +40,9 @@ class DeviceApiTests(unittest.TestCase):
         vector[0] = 1
         with api.database() as db:
             db.execute("UPDATE settings SET lesson_grace_minutes=10 WHERE id=1")
-            for table in ('device_attendance_events', 'lesson_roster', 'lessons', 'camera_devices', 'attendance', 'vectors', 'photos', 'students'):
+            for table in ('device_attendance_events', 'lesson_roster', 'lessons', 'camera_devices', 'attendance', 'vectors', 'photos', 'students', 'password_resets', 'invitations'):
                 db.execute(f'DELETE FROM {table}')
+            db.execute("DELETE FROM accounts WHERE username!='admin'")
             db.executemany('INSERT INTO students VALUES(?,?,?,?,?,1)', [
                 ('s1', 'First', 'A', None, '2025-01-01'),
                 ('s2', 'Other class', 'B', None, '2025-01-01'),
@@ -227,6 +228,82 @@ class DeviceApiTests(unittest.TestCase):
             self.assertEqual(client.post(f'/api/lessons/{lesson_id}/close').status_code,200)
         totals=client.get('/api/lesson-totals').json()
         self.assertEqual(next(r for r in totals if r['id']=='s2')['late'],0)
+
+    def test_parent_invitation_links_only_selected_student_and_filters_all_views(self):
+        api,client=self.api,self.client
+        self.assertEqual(client.post('/api/login',json={'username':'admin','password':'test-admin-password'}).status_code,200)
+        invite={'email':'parent1@example.test','role':'parent','scope':'s1','delivery':'link'}
+        with patch.object(api,'PUBLIC_ORIGIN','http://testserver'):
+            self.assertEqual(client.post('/api/invitations',json={**invite,'scope':''}).status_code,400)
+            self.assertEqual(client.post('/api/invitations',json={**invite,'scope':'missing'}).status_code,400)
+            response=client.post('/api/invitations',json=invite)
+            self.assertEqual(response.status_code,200,response.text)
+            token=response.json()['invite_url'].split('#invite=')[1]
+            self.assertEqual(client.post('/api/invitations',json={**invite,'email':'other@example.test'}).status_code,409)
+            details=client.post('/api/activation-info',json={'token':token}).json()
+            self.assertEqual(details['student_name'],'First')
+            self.assertEqual(client.post('/api/activate',json={'username':'wrong@example.test','password':'parent-password','token':token}).status_code,400)
+            self.assertEqual(client.post('/api/activate',json={'username':invite['email'],'password':'parent-password','token':token}).status_code,200)
+            self.assertEqual(client.post('/api/invitations',json={**invite,'email':'other@example.test'}).status_code,409)
+            with patch.object(api,'send_invitation') as send:
+                response=client.post('/api/invitations',json={**invite,'scope':'s2','email':'parent2@example.test','delivery':'email'})
+                self.assertEqual(response.status_code,200,response.text)
+                self.assertEqual(send.call_args.args[2],'Other class')
+        arrival=api.utc_iso(self.detected)
+        day=api.school_day(arrival)
+        with api.database() as db:
+            self.assertEqual(db.execute('SELECT guardian FROM students WHERE id=?',('s1',)).fetchone()[0],invite['email'])
+            db.execute('INSERT INTO lesson_roster(lesson,student,arrived) VALUES(1,?,?)',('s3',arrival))
+            db.execute('UPDATE lesson_roster SET arrived=? WHERE lesson=1 AND student=?',(arrival,'s1'))
+            db.execute('UPDATE lessons SET closed=? WHERE id=1',(arrival,))
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=Path(directory)/'g12-week13.json'
+            fixture.write_text('{"A":[["1|Math|Teacher A"]],"B":[["1|Science|Teacher B"]]}',encoding='utf-8')
+            with patch.object(api,'ROOT',Path(directory)), TestClient(api.app) as parent:
+                login=parent.post('/api/login',json={'username':invite['email'],'password':'parent-password'})
+                self.assertEqual(login.status_code,200,login.text)
+                dashboard=parent.get('/api/dashboard',params={'day':day}).json()
+                self.assertEqual([s['id'] for s in dashboard['linked_students']],['s1'])
+                self.assertEqual([s['id'] for s in dashboard['rows']],['s1'])
+                self.assertEqual(len(dashboard['activity']),1)
+                sessions=parent.get('/api/lessons',params={'day':api.school_day(self.detected-timedelta(minutes=5))}).json()['lessons']
+                self.assertEqual([s['id'] for s in sessions[0]['students']],['s1'])
+                self.assertEqual([s['id'] for s in parent.get('/api/lesson-totals').json()],['s1'])
+                self.assertEqual([s['id'] for s in parent.get('/api/subject-report').json()],['s1'])
+                calendar=parent.get('/api/attendance-calendar',params={'month':day}).json()
+                self.assertEqual(sum(row['present'] for row in calendar),1)
+                self.assertEqual(list(parent.get('/api/timetable').json()),['A'])
+                self.assertEqual(parent.get('/api/accounts').status_code,403)
+                self.assertEqual(parent.get('/api/students/s3/photos').status_code,403)
+                self.assertEqual(parent.get('/api/export').status_code,403)
+                self.assertEqual(parent.post('/api/invitations',json=invite).status_code,403)
+
+    def test_admin_can_link_existing_unlinked_parent_without_overwriting_another_parent(self):
+        api,client=self.api,self.client
+        self.assertEqual(client.post('/api/login',json={'username':'admin','password':'test-admin-password'}).status_code,200)
+        email='unlinked@example.test'
+        other='other-parent@example.test'
+        with api.database() as db:
+            db.executemany("INSERT INTO accounts(username,password,role) VALUES(?,?,'parent')",[(email,api.generate_password_hash('parent-password')),(other,api.generate_password_hash('parent-password'))])
+            db.execute('UPDATE students SET guardian=? WHERE id=?',(other,'s1'))
+        with TestClient(api.app) as parent:
+            self.assertEqual(parent.post('/api/login',json={'username':email,'password':'parent-password'}).status_code,200)
+            self.assertEqual(parent.get('/api/dashboard').json()['linked_students'],[])
+            self.assertEqual(client.patch('/api/accounts/'+email,json={'role':'parent','enabled':True,'scope':'s1'}).status_code,409)
+            self.assertEqual(client.patch('/api/accounts/'+email,json={'role':'parent','enabled':True,'scope':'s3'}).status_code,200)
+            self.assertEqual(parent.get('/api/dashboard').status_code,401)
+            self.assertEqual(parent.post('/api/login',json={'username':email,'password':'parent-password'}).status_code,200)
+            self.assertEqual([s['id'] for s in parent.get('/api/dashboard').json()['linked_students']],['s3'])
+            account=next(a for a in client.get('/api/accounts').json() if a['username']==email)
+            self.assertEqual(account['scope'],'s3')
+            self.assertEqual([s['id'] for s in account['linked_students']],['s3'])
+            self.assertEqual(client.patch('/api/students/s2',json={'name':'Other class','grade':'B','guardian':email}).status_code,409)
+            self.assertEqual(client.patch('/api/accounts/'+email,json={'role':'parent','enabled':True,'scope':'s2'}).status_code,200)
+            self.assertEqual(parent.post('/api/login',json={'username':email,'password':'parent-password'}).status_code,200)
+            self.assertEqual([s['id'] for s in parent.get('/api/dashboard').json()['linked_students']],['s2'])
+            with api.database() as db:
+                self.assertIsNone(db.execute('SELECT guardian FROM students WHERE id=?',('s3',)).fetchone()[0])
+                self.assertEqual(db.execute('SELECT guardian FROM students WHERE id=?',('s1',)).fetchone()[0],other)
 
 
 class AdminConfigTests(unittest.TestCase):
