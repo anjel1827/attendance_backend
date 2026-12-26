@@ -36,7 +36,7 @@ class DeviceApiTests(unittest.TestCase):
         vector = np.zeros(512, dtype=np.float32)
         vector[0] = 1
         with api.database() as db:
-            for table in ('device_attendance_events', 'lesson_roster', 'lessons', 'camera_devices', 'vectors', 'photos', 'students'):
+            for table in ('device_attendance_events', 'lesson_roster', 'lessons', 'camera_devices', 'attendance', 'vectors', 'photos', 'students'):
                 db.execute(f'DELETE FROM {table}')
             db.executemany('INSERT INTO students VALUES(?,?,?,?,?,1)', [
                 ('s1', 'First', 'A', None, '2026-12-26'),
@@ -141,6 +141,33 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/device/lessons/3/check-in', headers=headers, json={'image':'invalid'}).status_code, 409)
         with self.api.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM lessons WHERE is_demo=1').fetchone()[0], 2)
+
+    def test_daily_register_includes_live_lesson_arrivals_without_duplicates(self):
+        client = self.client
+        self.assertEqual(client.post('/api/login', json={'username':'admin','password':'test-admin-password'}).status_code, 200)
+        self.assertEqual(self.post_event().status_code, 200)
+        detected = self.detected.astimezone().replace(tzinfo=None)
+        day = detected.date().isoformat()
+        later = (detected + timedelta(minutes=1)).isoformat()
+        with self.api.database() as db:
+            db.execute('INSERT INTO lessons(id,title,grade,teacher,opened,closed,is_demo) VALUES(2,?,?,?,?,?,0)', ('Second lesson','A','teacher',later,later))
+            db.execute('INSERT INTO lesson_roster(lesson,student,arrived) VALUES(2,?,?)', ('s1',later))
+            db.execute('INSERT INTO lessons(id,title,grade,teacher,opened,closed,is_demo) VALUES(3,?,?,?,?,?,1)', ('Old presentation','A','teacher',later,later))
+            db.execute('INSERT INTO lesson_roster(lesson,student,arrived) VALUES(3,?,?)', ('s3',later))
+        dashboard = client.get('/api/dashboard',params={'day':day}).json()
+        rows = {row['id']:row for row in dashboard['rows']}
+        self.assertEqual(rows['s1']['status'], 'Present')
+        self.assertEqual(rows['s1']['arrival'], detected.strftime('%H:%M:%S'))
+        self.assertIsNone(rows['s3']['arrival'])
+        self.assertEqual(dashboard['history'], [{'day':day,'status':'Present','count':1}])
+        self.assertEqual(len(dashboard['activity']), 1)
+        with self.api.database() as db:
+            db.execute('INSERT INTO attendance VALUES(?,?,?,?)', ('s1',day,'08:30:00','Late'))
+        dashboard = client.get('/api/dashboard',params={'day':day}).json()
+        row = next(row for row in dashboard['rows'] if row['id']=='s1')
+        self.assertEqual((row['arrival'],row['status']), ('08:30:00','Late'))
+        self.assertEqual(dashboard['history'], [{'day':day,'status':'Late','count':1}])
+        self.assertEqual(len(dashboard['activity']),1)
 
 
 class AdminConfigTests(unittest.TestCase):

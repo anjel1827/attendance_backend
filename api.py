@@ -645,6 +645,31 @@ def archive(student_id: str, request: Request):
     return {}
 
 
+DAILY_ATTENDANCE_CTE = """
+WITH lesson_arrivals AS (
+    SELECT r.student,substr(r.arrived,1,10) AS day,
+           min(substr(r.arrived,12,8)) AS arrival
+    FROM lesson_roster r JOIN lessons l ON l.id=r.lesson
+    WHERE l.is_demo=0 AND r.arrived IS NOT NULL
+    GROUP BY r.student,substr(r.arrived,1,10)
+), daily_attendance AS (
+    SELECT a.student,a.day,a.arrival,a.status FROM attendance a
+    WHERE NOT EXISTS (
+        SELECT 1 FROM lesson_arrivals l
+        WHERE l.student=a.student AND l.day=a.day
+          AND (a.arrival IS NULL OR coalesce(a.status,'') NOT IN ('Present','Late'))
+    )
+    UNION ALL
+    SELECT l.student,l.day,l.arrival,'Present' AS status FROM lesson_arrivals l
+    WHERE NOT EXISTS (
+        SELECT 1 FROM attendance a
+        WHERE a.student=l.student AND a.day=l.day
+          AND a.arrival IS NOT NULL AND a.status IN ('Present','Late')
+    )
+)
+"""
+
+
 @app.get("/api/dashboard")
 def dashboard(request: Request, day: date | None = None):
     username, role, scope = account(request)
@@ -652,17 +677,18 @@ def dashboard(request: Request, day: date | None = None):
     day_text = day.isoformat()
     current = datetime.now()
     with database() as db:
+        db.execute("BEGIN")
         cutoff = db.execute("SELECT cutoff FROM settings WHERE id=1").fetchone()[0]
-        students = [] if role=='teacher' else db.execute("""
+        students = [] if role=='teacher' else db.execute(DAILY_ATTENDANCE_CTE + """
             SELECT s.id,s.name,s.grade,s.guardian,s.active,a.arrival,a.status
-            FROM students s LEFT JOIN attendance a ON s.id=a.student AND a.day=?
+            FROM students s LEFT JOIN daily_attendance a ON s.id=a.student AND a.day=?
             WHERE s.enrolled<=? AND (s.active=1 OR a.day IS NOT NULL)
               AND s.grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27')
               AND (? IN ('admin','manager') OR (?='parent' AND s.guardian=?)
                    OR (?='teacher' AND s.grade=?) OR (?='student' AND s.id=?)) ORDER BY s.name
         """, (day_text, day_text, role, role, username, role, scope, role, scope)).fetchall()
-        history = [] if role=='teacher' else db.execute("""
-            SELECT a.day,a.status,count(*) AS count FROM attendance a
+        history = [] if role=='teacher' else db.execute(DAILY_ATTENDANCE_CTE + """
+            SELECT a.day,a.status,count(*) AS count FROM daily_attendance a
             JOIN students s ON s.id=a.student
             WHERE a.day BETWEEN date(?,'-29 days') AND ?
               AND s.grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27')
@@ -670,12 +696,8 @@ def dashboard(request: Request, day: date | None = None):
                    OR (?='teacher' AND s.grade=?) OR (?='student' AND s.id=?))
             GROUP BY a.day,a.status ORDER BY a.day
         """, (day_text, day_text, role, role, username, role, scope, role, scope)).fetchall()
-    missing = "Absent" if day < current.date() or (day == current.date() and current.time() >= time(15)) else "Pending"
-    rows = [{**dict(s), "guardian": s["guardian"] if role == "admin" else None,
-             "status": s["status"] or missing} for s in students]
-    with database() as db:
-        activity = [] if role=='teacher' else db.execute("""
-            SELECT a.day,a.arrival,a.status,s.name FROM attendance a
+        activity = [] if role=='teacher' else db.execute(DAILY_ATTENDANCE_CTE + """
+            SELECT a.day,a.arrival,a.status,s.name FROM daily_attendance a
             JOIN students s ON s.id=a.student
             WHERE a.day=? 
               AND s.grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27')
@@ -683,6 +705,9 @@ def dashboard(request: Request, day: date | None = None):
                    OR (?='teacher' AND s.grade=?) OR (?='student' AND s.id=?))
             ORDER BY a.arrival,s.name
         """, (day_text, role, role, username, role, scope, role, scope)).fetchall()
+    missing = "Absent" if day < current.date() or (day == current.date() and current.time() >= time(15)) else "Pending"
+    rows = [{**dict(s), "guardian": s["guardian"] if role == "admin" else None,
+             "status": s["status"] or missing} for s in students]
     return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "cutoff": cutoff, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
 
 
