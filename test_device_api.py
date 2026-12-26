@@ -18,6 +18,8 @@ class DeviceApiTests(unittest.TestCase):
         os.environ['LIVETRACE_ADMIN_PASSWORD'] = 'test-admin-password'
         os.environ['LIVETRACE_ADMIN_EMAIL'] = 'admin'
         os.environ['LIVETRACE_PUBLIC_ORIGIN'] = ''
+        os.environ['LIVETRACE_SCHOOL_TIMEZONE'] = 'Africa/Cairo'
+        os.environ['LIVETRACE_LEGACY_TIMEZONE'] = 'UTC'
         import api
         cls.api = api
         cls.client = TestClient(api.app)
@@ -32,16 +34,17 @@ class DeviceApiTests(unittest.TestCase):
         self.token = 'a' * 43
         self.headers = {'Authorization': 'Bearer ' + self.token}
         self.detected = datetime.now(timezone.utc) - timedelta(seconds=5)
-        opened = (self.detected.astimezone().replace(tzinfo=None) - timedelta(minutes=5)).isoformat()
+        opened = (self.detected - timedelta(minutes=5)).isoformat()
         vector = np.zeros(512, dtype=np.float32)
         vector[0] = 1
         with api.database() as db:
+            db.execute("UPDATE settings SET cutoff='08:00',lesson_grace_minutes=10 WHERE id=1")
             for table in ('device_attendance_events', 'lesson_roster', 'lessons', 'camera_devices', 'attendance', 'vectors', 'photos', 'students'):
                 db.execute(f'DELETE FROM {table}')
             db.executemany('INSERT INTO students VALUES(?,?,?,?,?,1)', [
-                ('s1', 'First', 'A', None, '2026-12-26'),
-                ('s2', 'Other class', 'B', None, '2026-12-26'),
-                ('s3', 'No roster', 'A', None, '2026-12-26'),
+                ('s1', 'First', 'A', None, '2025-01-01'),
+                ('s2', 'Other class', 'B', None, '2025-01-01'),
+                ('s3', 'No roster', 'A', None, '2025-01-01'),
             ])
             db.executemany('INSERT INTO vectors VALUES(?,?)', [(s, vector.tobytes()) for s in ('s1','s2','s3')])
             db.execute('INSERT INTO camera_devices(name,grade,secret_hash) VALUES(?,?,?)', ('Pi','A',api.token_hash(self.token)))
@@ -99,7 +102,7 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(self.post_event(student_id='s3').status_code, 409)
         with self.api.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM device_attendance_events').fetchone()[0], 1)
-            self.assertEqual(db.execute('SELECT arrived FROM lesson_roster').fetchone()[0], self.detected.astimezone().replace(tzinfo=None).isoformat())
+            self.assertEqual(db.execute('SELECT arrived FROM lesson_roster').fetchone()[0], self.api.utc_iso(self.detected))
 
     def test_scope_and_device_auth(self):
         self.assertEqual(self.client.get('/api/device/embeddings').status_code, 401)
@@ -112,7 +115,7 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/device/embeddings', headers=self.headers).status_code, 401)
 
     def test_offline_event_for_closed_lesson(self):
-        closed = (self.detected.astimezone().replace(tzinfo=None) + timedelta(seconds=1)).isoformat()
+        closed = (self.detected + timedelta(seconds=1)).isoformat()
         with self.api.database() as db:
             db.execute('UPDATE lessons SET closed=? WHERE id=1', (closed,))
         self.assertEqual(self.post_event().status_code, 200)
@@ -120,9 +123,9 @@ class DeviceApiTests(unittest.TestCase):
 
     def test_presentation_records_cannot_be_viewed_or_checked_in(self):
         self.assertEqual(self.client.post('/api/login', json={'username':'admin','password':'test-admin-password'}).status_code, 200)
-        opened = (self.detected.astimezone().replace(tzinfo=None) - timedelta(minutes=15)).isoformat()
-        closed = self.detected.astimezone().replace(tzinfo=None).isoformat()
-        day = opened[:10]
+        opened = (self.detected - timedelta(minutes=15)).isoformat()
+        closed = self.detected.isoformat()
+        day = self.api.school_day((self.detected - timedelta(minutes=5)).isoformat())
         with self.api.database() as db:
             db.execute('INSERT INTO lessons(id,title,grade,teacher,opened,closed,is_demo) VALUES(2,?,?,?,?,?,1)', ('Old presentation','A','teacher',opened,closed))
             db.execute('INSERT INTO lesson_roster(lesson,student,arrived) VALUES(2,?,?)', ('s1',closed))
@@ -146,8 +149,8 @@ class DeviceApiTests(unittest.TestCase):
         client = self.client
         self.assertEqual(client.post('/api/login', json={'username':'admin','password':'test-admin-password'}).status_code, 200)
         self.assertEqual(self.post_event().status_code, 200)
-        detected = self.detected.astimezone().replace(tzinfo=None)
-        day = detected.date().isoformat()
+        detected = self.detected
+        day = self.api.school_day(detected)
         later = (detected + timedelta(minutes=1)).isoformat()
         with self.api.database() as db:
             db.execute('INSERT INTO lessons(id,title,grade,teacher,opened,closed,is_demo) VALUES(2,?,?,?,?,?,0)', ('Second lesson','A','teacher',later,later))
@@ -157,7 +160,7 @@ class DeviceApiTests(unittest.TestCase):
         dashboard = client.get('/api/dashboard',params={'day':day}).json()
         rows = {row['id']:row for row in dashboard['rows']}
         self.assertEqual(rows['s1']['status'], 'Present')
-        self.assertEqual(rows['s1']['arrival'], detected.strftime('%H:%M:%S'))
+        self.assertEqual(rows['s1']['arrival'], self.api.utc_iso(detected))
         self.assertIsNone(rows['s3']['arrival'])
         self.assertEqual(dashboard['history'], [{'day':day,'status':'Present','count':1}])
         self.assertEqual(len(dashboard['activity']), 1)
@@ -165,9 +168,54 @@ class DeviceApiTests(unittest.TestCase):
             db.execute('INSERT INTO attendance VALUES(?,?,?,?)', ('s1',day,'08:30:00','Late'))
         dashboard = client.get('/api/dashboard',params={'day':day}).json()
         row = next(row for row in dashboard['rows'] if row['id']=='s1')
-        self.assertEqual((row['arrival'],row['status']), ('08:30:00','Late'))
+        self.assertEqual((row['arrival'],row['status']), (self.api.utc_iso(day+'T08:30:00'),'Late'))
         self.assertEqual(dashboard['history'], [{'day':day,'status':'Late','count':1}])
         self.assertEqual(len(dashboard['activity']),1)
+
+    def test_grace_setting_snapshot_late_and_school_midnight(self):
+        api,client=self.api,self.client
+        self.assertEqual(client.post('/api/login',json={'username':'admin','password':'test-admin-password'}).status_code,200)
+        self.assertEqual(client.put('/api/settings',json={'cutoff':'08:00','lesson_grace_minutes':-1}).status_code,422)
+        self.assertEqual(client.put('/api/settings',json={'cutoff':'08:00','lesson_grace_minutes':3}).status_code,200)
+        opened=datetime(2025,12,25,21,58,tzinfo=timezone.utc)
+        with patch.object(api,'utc_now',return_value=opened):
+            created=client.post('/api/lessons',json={'title':'Midnight lesson','grade':'B'})
+        self.assertEqual(created.status_code,200,created.text)
+        lesson_id=created.json()['id']
+        with api.database() as db:
+            db.execute('INSERT INTO camera_devices(name,grade,secret_hash) VALUES(?,?,?)',('Pi B','B',api.token_hash('b'*43)))
+        headers={'Authorization':'Bearer '+'b'*43}
+        self.assertEqual(client.put('/api/settings',json={'cutoff':'08:00','lesson_grace_minutes':0}).status_code,200)
+        lesson=client.get('/api/device/lesson',headers=headers).json()['lesson']
+        self.assertEqual(lesson['grace_minutes'],3)
+        self.assertEqual(lesson['opened'],api.utc_iso(opened))
+        late=opened+timedelta(minutes=3,seconds=1)
+        offset=timezone(timedelta(hours=5,minutes=30))
+        payload={'event_id':'offset-event','lesson_id':lesson_id,'student_id':'s2','detected_at':late.astimezone(offset).isoformat()}
+        result=client.post('/api/device/attendance',headers=headers,json=payload)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json()['status'],'Late')
+        payload['detected_at']=late.isoformat()
+        self.assertTrue(client.post('/api/device/attendance',headers=headers,json=payload).json()['duplicate'])
+        lessons=client.get('/api/lessons',params={'day':'2025-12-25'}).json()['lessons']
+        row=next(l for l in lessons if l['id']==lesson_id)
+        self.assertEqual(row['students'][0]['status'],'Late')
+        self.assertEqual(row['students'][0]['arrived'],api.utc_iso(late))
+        calendar=client.get('/api/attendance-calendar',params={'month':'2025-12-25'}).json()
+        self.assertEqual(next(d for d in calendar if d['day']=='2025-12-25')['late'],1)
+        dashboard=client.get('/api/dashboard',params={'day':'2025-12-26'}).json()
+        daily=next(s for s in dashboard['rows'] if s['id']=='s2')
+        self.assertEqual((daily['status'],daily['arrival']),('Late',api.utc_iso(late)))
+        self.assertEqual(dashboard['lesson_grace_minutes'],0)
+        # An older event replayed after the late event must preserve the first actual arrival.
+        payload.update(event_id='earlier-event',detected_at=(opened+timedelta(minutes=3)).isoformat())
+        self.assertEqual(client.post('/api/device/attendance',headers=headers,json=payload).json()['status'],'Present')
+        self.assertEqual(api.utc_iso('2025-12-25T21:58:00'),api.utc_iso(opened))
+        self.assertEqual(api.school_day('2025-12-25T22:01:00'),'2025-12-26')
+        with patch.object(api,'utc_now',return_value=opened+timedelta(minutes=10)):
+            self.assertEqual(client.post(f'/api/lessons/{lesson_id}/close').status_code,200)
+        totals=client.get('/api/lesson-totals').json()
+        self.assertEqual(next(r for r in totals if r['id']=='s2')['late'],0)
 
 
 class AdminConfigTests(unittest.TestCase):

@@ -16,6 +16,7 @@ from email.message import EmailMessage
 from urllib.parse import urlsplit
 from typing import Literal
 from threading import Lock
+from zoneinfo import ZoneInfo
 
 import cv2
 import numpy as np
@@ -26,6 +27,45 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=False)
+SCHOOL_TIMEZONE = ZoneInfo(os.environ.get("LIVETRACE_SCHOOL_TIMEZONE", "Africa/Cairo"))
+# Existing naive timestamps were written in the deployment server's timezone.
+LEGACY_TIMEZONE = ZoneInfo(os.environ.get("LIVETRACE_LEGACY_TIMEZONE", "UTC"))
+DEFAULT_LESSON_GRACE_MINUTES = 10
+
+
+def parse_utc(value):
+    instant = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=LEGACY_TIMEZONE)
+    return instant.astimezone(timezone.utc)
+
+
+def utc_iso(value):
+    return parse_utc(value).isoformat(timespec="microseconds") if value else None
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def school_now():
+    return utc_now().astimezone(SCHOOL_TIMEZONE)
+
+
+def school_day(value):
+    return parse_utc(value).astimezone(SCHOOL_TIMEZONE).date().isoformat() if value else None
+
+
+def gate_instant(day, arrival):
+    if not arrival:
+        return None
+    # Older daily rows contain a server-local time only; newer rows contain UTC instants.
+    return utc_iso(arrival if len(arrival) >= 10 and arrival[4] == "-" else f"{day}T{arrival}")
+
+
+def lesson_late(opened, arrived, grace_minutes):
+    return int(bool(arrived) and parse_utc(arrived) > parse_utc(opened) + timedelta(minutes=grace_minutes))
+
 PRIMARY_ADMIN = os.environ.get("LIVETRACE_ADMIN_EMAIL", "admin").strip().lower()
 if PRIMARY_ADMIN != "admin" and (len(PRIMARY_ADMIN) > 100 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", PRIMARY_ADMIN)):
     raise RuntimeError("LIVETRACE_ADMIN_EMAIL must be a valid email address.")
@@ -48,6 +88,10 @@ def database():
     db = sqlite3.connect(DATABASE)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
+    db.create_function("utc_iso", 1, utc_iso, deterministic=True)
+    db.create_function("school_day", 1, school_day, deterministic=True)
+    db.create_function("gate_instant", 2, gate_instant, deterministic=True)
+    db.create_function("lesson_late", 3, lesson_late, deterministic=True)
     try:
         with db:
             yield db
@@ -108,7 +152,7 @@ with database() as db:
             PRIMARY KEY(device,event_id)
         );
         CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, cutoff TEXT NOT NULL);
-        INSERT OR IGNORE INTO settings VALUES(1,'08:00');
+        INSERT OR IGNORE INTO settings(id,cutoff) VALUES(1,'08:00');
     """)
     migrations = (
         ("accounts", "subjects", "TEXT NOT NULL DEFAULT ''"),
@@ -122,6 +166,8 @@ with database() as db:
         ("invitations", "scope", "TEXT NOT NULL DEFAULT ''"),
         ("camera_devices", "synced_version", "TEXT"),
         ("camera_devices", "synced_at", "TEXT"),
+        ("settings", "lesson_grace_minutes", f"INTEGER NOT NULL DEFAULT {DEFAULT_LESSON_GRACE_MINUTES} CHECK(lesson_grace_minutes BETWEEN 0 AND 180)"),
+        ("lessons", "grace_minutes", f"INTEGER NOT NULL DEFAULT {DEFAULT_LESSON_GRACE_MINUTES} CHECK(grace_minutes BETWEEN 0 AND 180)"),
     )
     for table, column, definition in migrations:
         if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
@@ -607,7 +653,7 @@ def register(request: Request, id: str = Form(), name: str = Form(), grade: str 
         with database() as db:
             if guardian and not db.execute("SELECT 1 FROM accounts WHERE username=? AND role='parent'", (guardian,)).fetchone():
                 raise HTTPException(400, "Create the parent account first.")
-            db.execute("INSERT INTO students VALUES(?,?,?,?,?,1)", (id, name, grade, guardian or None, date.today().isoformat()))
+            db.execute("INSERT INTO students VALUES(?,?,?,?,?,1)", (id, name, grade, guardian or None, school_now().date().isoformat()))
             save_photos(db, id, images, vectors)
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Student ID already exists.")
@@ -646,23 +692,35 @@ def archive(student_id: str, request: Request):
 
 
 DAILY_ATTENDANCE_CTE = """
-WITH lesson_arrivals AS (
-    SELECT r.student,substr(r.arrived,1,10) AS day,
-           min(substr(r.arrived,12,8)) AS arrival
+WITH ranked_lesson_arrivals AS (
+    SELECT r.student,school_day(r.arrived) AS day,utc_iso(r.arrived) AS arrival,
+           CASE WHEN lesson_late(l.opened,r.arrived,l.grace_minutes) THEN 'Late' ELSE 'Present' END AS status,
+           row_number() OVER (PARTITION BY r.student,school_day(r.arrived)
+                              ORDER BY utc_iso(r.arrived),l.id) AS position
     FROM lesson_roster r JOIN lessons l ON l.id=r.lesson
     WHERE l.is_demo=0 AND r.arrived IS NOT NULL
-    GROUP BY r.student,substr(r.arrived,1,10)
+), lesson_arrivals AS (
+    SELECT student,day,arrival,status FROM ranked_lesson_arrivals WHERE position=1
+), ranked_gate_records AS (
+    SELECT a.student,coalesce(school_day(gate_instant(a.day,a.arrival)),a.day) AS day,
+           gate_instant(a.day,a.arrival) AS arrival,a.status,
+           row_number() OVER (PARTITION BY a.student,coalesce(school_day(gate_instant(a.day,a.arrival)),a.day)
+                              ORDER BY CASE WHEN a.arrival IS NOT NULL AND a.status IN ('Present','Late') THEN 0 ELSE 1 END,
+                              gate_instant(a.day,a.arrival),a.day) AS position
+    FROM attendance a
+), gate_records AS (
+    SELECT student,day,arrival,status FROM ranked_gate_records WHERE position=1
 ), daily_attendance AS (
-    SELECT a.student,a.day,a.arrival,a.status FROM attendance a
+    SELECT a.student,a.day,a.arrival,a.status FROM gate_records a
     WHERE NOT EXISTS (
         SELECT 1 FROM lesson_arrivals l
         WHERE l.student=a.student AND l.day=a.day
           AND (a.arrival IS NULL OR coalesce(a.status,'') NOT IN ('Present','Late'))
     )
     UNION ALL
-    SELECT l.student,l.day,l.arrival,'Present' AS status FROM lesson_arrivals l
+    SELECT l.student,l.day,l.arrival,l.status FROM lesson_arrivals l
     WHERE NOT EXISTS (
-        SELECT 1 FROM attendance a
+        SELECT 1 FROM gate_records a
         WHERE a.student=l.student AND a.day=l.day
           AND a.arrival IS NOT NULL AND a.status IN ('Present','Late')
     )
@@ -673,12 +731,12 @@ WITH lesson_arrivals AS (
 @app.get("/api/dashboard")
 def dashboard(request: Request, day: date | None = None):
     username, role, scope = account(request)
-    day = day or date.today()
+    current = school_now()
+    day = day or current.date()
     day_text = day.isoformat()
-    current = datetime.now()
     with database() as db:
         db.execute("BEGIN")
-        cutoff = db.execute("SELECT cutoff FROM settings WHERE id=1").fetchone()[0]
+        policy = db.execute("SELECT cutoff,lesson_grace_minutes FROM settings WHERE id=1").fetchone()
         students = [] if role=='teacher' else db.execute(DAILY_ATTENDANCE_CTE + """
             SELECT s.id,s.name,s.grade,s.guardian,s.active,a.arrival,a.status
             FROM students s LEFT JOIN daily_attendance a ON s.id=a.student AND a.day=?
@@ -708,11 +766,12 @@ def dashboard(request: Request, day: date | None = None):
     missing = "Absent" if day < current.date() or (day == current.date() and current.time() >= time(15)) else "Pending"
     rows = [{**dict(s), "guardian": s["guardian"] if role == "admin" else None,
              "status": s["status"] or missing} for s in students]
-    return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "cutoff": cutoff, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
+    return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "cutoff": policy["cutoff"], "lesson_grace_minutes": policy["lesson_grace_minutes"], "school_timezone": SCHOOL_TIMEZONE.key, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
 
 
 class Cutoff(BaseModel):
     cutoff: time
+    lesson_grace_minutes: int | None = Field(default=None, ge=0, le=180)
 
 
 @app.put("/api/settings")
@@ -721,7 +780,8 @@ def settings(data: Cutoff, request: Request):
     if data.cutoff.tzinfo or data.cutoff >= time(15):
         raise HTTPException(400, "Choose a local time before 15:00.")
     with database() as db:
-        db.execute("UPDATE settings SET cutoff=? WHERE id=1", (data.cutoff.strftime("%H:%M"),))
+        db.execute("UPDATE settings SET cutoff=?,lesson_grace_minutes=coalesce(?,lesson_grace_minutes) WHERE id=1",
+                   (data.cutoff.strftime("%H:%M"), data.lesson_grace_minutes))
     return {}
 
 
@@ -758,7 +818,7 @@ def match_camera_face(data, entries):
 
 
 def record(student_id, grade=None):
-    current = datetime.now()
+    current = school_now()
     with database() as db:
         student = db.execute("SELECT name FROM students WHERE id=? AND active=1 AND (? IS NULL OR grade=?)",
                              (student_id, grade, grade)).fetchone()
@@ -767,7 +827,7 @@ def record(student_id, grade=None):
         cutoff = time.fromisoformat(db.execute("SELECT cutoff FROM settings WHERE id=1").fetchone()[0])
         status = "Late" if current.time() > cutoff else "Present"
         inserted = db.execute("INSERT OR IGNORE INTO attendance VALUES(?,?,?,?)",
-                              (student_id, current.date().isoformat(), current.strftime("%H:%M:%S"), status)).rowcount
+                              (student_id, current.date().isoformat(), utc_iso(current), status)).rowcount
     return {"message": f"{student['name']} · {status}" if inserted else f"{student['name']} already recorded today."}
 
 
@@ -797,7 +857,7 @@ def lesson_visibility(role, scope, user):
 
 def lesson_status(row):
     if row["arrived"]:
-        return "Present"
+        return "Late" if lesson_late(row["opened"], row["arrived"], row["grace_minutes"]) else "Present"
     return "Absent" if row["closed"] else "Pending"
 
 
@@ -830,7 +890,7 @@ def subject_report(request: Request):
                    l.opened,r.arrived FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
             JOIN students s ON s.id=r.student
             WHERE l.is_demo=0 AND l.closed IS NOT NULL AND s.active=1 AND {visibility}
-            ORDER BY l.opened DESC
+            ORDER BY utc_iso(l.opened) DESC
         """,params)
         for row in rows:
             if row["id"] not in reports:
@@ -841,7 +901,7 @@ def subject_report(request: Request):
             if row["arrived"]:
                 item["present"] += 1
             else:
-                item["absences"].append(row["opened"][:16])
+                item["absences"].append(utc_iso(row["opened"]))
     return [{**r,"subjects":sorted(r["subjects"].values(),key=lambda x:x["title"])}
             for r in reports.values()]
 
@@ -854,14 +914,14 @@ def attendance_calendar(request: Request, month: date):
     visibility,params=lesson_visibility(role,scope,user)
     with database() as db:
         rows=db.execute(f"""
-            SELECT substr(l.opened,1,10) AS day,count(DISTINCT l.id) AS lessons,
+            SELECT school_day(l.opened) AS day,count(DISTINCT l.id) AS lessons,
                    count(r.arrived) AS present,
-                   0 AS late,
+                   count(*) FILTER (WHERE lesson_late(l.opened,r.arrived,l.grace_minutes)) AS late,
                    sum(CASE WHEN r.arrived IS NULL AND l.closed IS NOT NULL THEN 1 ELSE 0 END) AS absent,
                    sum(CASE WHEN r.arrived IS NULL AND l.closed IS NULL THEN 1 ELSE 0 END) AS pending
             FROM lessons l JOIN lesson_roster r ON r.lesson=l.id JOIN students s ON s.id=r.student
-            WHERE l.opened>=? AND l.opened<? AND l.is_demo=0 AND {visibility}
-            GROUP BY substr(l.opened,1,10) ORDER BY day
+            WHERE school_day(l.opened)>=? AND school_day(l.opened)<? AND l.is_demo=0 AND {visibility}
+            GROUP BY school_day(l.opened) ORDER BY day
         """,(first.isoformat(),next_month.isoformat(),*params)).fetchall()
     return [dict(row) for row in rows]
 
@@ -869,27 +929,27 @@ def attendance_calendar(request: Request, month: date):
 @app.get("/api/lessons")
 def lessons(request: Request, day: date | None = None):
     user, role, scope = account(request)
-    day = day or date.today()
+    day = day or school_now().date()
     visibility, parameters = lesson_visibility(role, scope, user)
     with database() as db:
         rows = db.execute(f"""
-            SELECT l.id,l.title,l.grade,l.teacher,l.opened,l.closed,
+            SELECT l.id,l.title,l.grade,l.teacher,l.opened,l.closed,l.grace_minutes,
                    s.id AS student,s.name,r.arrived
             FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
             JOIN students s ON s.id=r.student
-            WHERE l.is_demo=0 AND substr(l.opened,1,10)=? AND {visibility}
-            ORDER BY l.opened DESC,l.id DESC,s.name
+            WHERE l.is_demo=0 AND school_day(l.opened)=? AND {visibility}
+            ORDER BY utc_iso(l.opened) DESC,l.id DESC,s.name
         """, (day.isoformat(), *parameters)).fetchall()
     grouped = {}
     for row in rows:
         item = grouped.setdefault(row["id"], {
             "id":row["id"], "title":row["title"], "grade":row["grade"],
-            "opened":row["opened"], "closed":row["closed"],
+            "opened":utc_iso(row["opened"]), "closed":utc_iso(row["closed"]), "grace_minutes":row["grace_minutes"],
             "editable":role=="admin" or (role=="teacher" and row["teacher"]==user),
             "students":[]
         })
         status = lesson_status(row)
-        item["students"].append({"id":row["student"],"name":row["name"],"arrived":row["arrived"],"status":status})
+        item["students"].append({"id":row["student"],"name":row["name"],"arrived":utc_iso(row["arrived"]),"status":status})
     return {"role":role,"scope":scope if role=="teacher" else "", "subjects":teacher_subjects(user) if role=="teacher" else [], "lessons":list(grouped.values())}
 
 
@@ -911,8 +971,9 @@ def open_lesson(data: LessonInput, request: Request):
             raise HTTPException(400, "There are no active students in this grade.")
         if db.execute("SELECT 1 FROM lessons WHERE grade=? AND closed IS NULL",(grade,)).fetchone():
             raise HTTPException(409, "Close the current lesson for this grade first.")
-        lesson_id = db.execute("INSERT INTO lessons(title,grade,teacher,opened,subject) VALUES(?,?,?,?,?)",
-                               (data.title.strip(),grade,user,datetime.now().isoformat(),subject)).lastrowid
+        grace = db.execute("SELECT lesson_grace_minutes FROM settings WHERE id=1").fetchone()[0]
+        lesson_id = db.execute("INSERT INTO lessons(title,grade,teacher,opened,subject,grace_minutes) VALUES(?,?,?,?,?,?)",
+                               (data.title.strip(),grade,user,utc_iso(utc_now()),subject,grace)).lastrowid
         db.executemany("INSERT INTO lesson_roster(lesson,student) VALUES(?,?)",
                        [(lesson_id,row["id"]) for row in students])
     return {"id":lesson_id}
@@ -926,7 +987,7 @@ def lesson_totals(request: Request):
         rows=db.execute(f"""
             SELECT s.id,s.name,s.grade,count(*) AS lessons,
                    sum(CASE WHEN r.arrived IS NOT NULL THEN 1 ELSE 0 END) AS present,
-                   0 AS late
+                   count(*) FILTER (WHERE lesson_late(l.opened,r.arrived,l.grace_minutes)) AS late
             FROM lesson_roster r JOIN lessons l ON l.id=r.lesson JOIN students s ON s.id=r.student
             WHERE l.closed IS NOT NULL AND l.is_demo=0 AND {visibility}
             GROUP BY s.id,s.name,s.grade ORDER BY s.name
@@ -949,22 +1010,25 @@ def close_lesson(lesson_id: int, request: Request):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         editable_lesson(db,lesson_id,request)
-        db.execute("UPDATE lessons SET closed=? WHERE id=?", (datetime.now().isoformat(),lesson_id))
+        db.execute("UPDATE lessons SET closed=? WHERE id=?", (utc_iso(utc_now()),lesson_id))
     return {}
 
 
 def mark_lesson_arrival(db, lesson_id, student_id, detected_at=None):
     row = db.execute("""
-        SELECT s.name,r.arrived FROM lesson_roster r JOIN students s ON s.id=r.student
+        SELECT s.name,r.arrived,l.opened,l.grace_minutes FROM lesson_roster r JOIN students s ON s.id=r.student
+        JOIN lessons l ON l.id=r.lesson
         WHERE r.lesson=? AND r.student=?
     """, (lesson_id,student_id)).fetchone()
     if not row:
         raise HTTPException(404, "Student is not on this lesson roster.")
-    if row["arrived"]:
+    when = utc_iso(detected_at or utc_now())
+    if row["arrived"] and (detected_at is None or parse_utc(row["arrived"]) <= parse_utc(when)):
         return {"message":f"{row['name']} was already marked present."}
     db.execute("UPDATE lesson_roster SET arrived=? WHERE lesson=? AND student=?",
-               (detected_at or datetime.now().isoformat(),lesson_id,student_id))
-    return {"message":f"{row['name']} marked present."}
+               (when,lesson_id,student_id))
+    status = "Late" if lesson_late(row["opened"], when, row["grace_minutes"]) else "Present"
+    return {"message":f"{row['name']} marked {status.lower()}.", "status":status}
 
 
 @app.post("/api/lessons/{lesson_id}/students/{student_id}")
@@ -996,7 +1060,7 @@ def export_lesson(lesson_id: int, request: Request):
     visibility, params = lesson_visibility(role, scope, user)
     with database() as db:
         rows = db.execute(f"""
-            SELECT l.title,l.grade,l.opened,l.closed,s.id,s.name,r.arrived
+            SELECT l.title,l.grade,l.opened,l.closed,l.grace_minutes,s.id,s.name,r.arrived
             FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
             JOIN students s ON s.id=r.student
             WHERE l.is_demo=0 AND l.id=? AND {visibility}
@@ -1010,7 +1074,7 @@ def export_lesson(lesson_id: int, request: Request):
     sheet.append(["Lesson","Class","Opened","Closed","Student ID","Student","Arrival","Status","Record type"])
     for row in rows:
         status = lesson_status(row)
-        sheet.append([row[key] for key in ("title","grade","opened","closed","id","name","arrived")]+[status,"Live"])
+        sheet.append([row["title"],row["grade"],utc_iso(row["opened"]),utc_iso(row["closed"]),row["id"],row["name"],utc_iso(row["arrived"]),status,"Live"])
         for cell in sheet[sheet.max_row]:
             if isinstance(cell.value,str):
                 cell.data_type = "s"
@@ -1054,6 +1118,8 @@ def list_devices(request: Request):
         )]
         versions = {}
         for device in devices:
+            device["last_seen"] = utc_iso(device["last_seen"])
+            device["synced_at"] = utc_iso(device["synced_at"])
             grade = device["grade"]
             if grade not in versions:
                 versions[grade] = embedding_snapshot(db, grade)["version"]
@@ -1130,7 +1196,7 @@ def device_embeddings(request: Request, version: str | None = None):
         device = authenticate_device(request, db)
         snapshot = embedding_snapshot(db, device["grade"])
         db.execute("UPDATE camera_devices SET last_seen=? WHERE id=?",
-                   (datetime.now().isoformat(), device["id"]))
+                   (utc_iso(utc_now()), device["id"]))
     if version == snapshot["version"]:
         return {"version": version, "changed": False}
     return {"changed": True, **snapshot}
@@ -1147,7 +1213,7 @@ def acknowledge_device_sync(data: SyncAck, request: Request):
         device = authenticate_device(request, db)
         if embedding_snapshot(db, device["grade"])["version"] != data.version:
             raise HTTPException(409, "Face templates changed. Synchronize again.")
-        now = datetime.now().isoformat()
+        now = utc_iso(utc_now())
         db.execute("UPDATE camera_devices SET synced_version=?,synced_at=?,last_seen=? WHERE id=?",
                    (data.version, now, now, device["id"]))
     return {"version": data.version, "synced_at": now}
@@ -1164,22 +1230,22 @@ class DeviceAttendance(BaseModel):
 def device_attendance(data: DeviceAttendance, request: Request):
     if data.detected_at.tzinfo is None:
         raise HTTPException(422, "detected_at must include a timezone.")
-    detected = data.detected_at.astimezone().replace(tzinfo=None)
-    timestamp = detected.isoformat()
+    detected = parse_utc(data.detected_at)
+    timestamp = utc_iso(detected)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         device = authenticate_device(request, db)
         previous = db.execute("SELECT lesson,student,detected_at FROM device_attendance_events WHERE device=? AND event_id=?",
                               (device["id"], data.event_id)).fetchone()
         if previous:
-            if (previous["lesson"], previous["student"], previous["detected_at"]) != (data.lesson_id, data.student_id, timestamp):
+            if (previous["lesson"], previous["student"], utc_iso(previous["detected_at"])) != (data.lesson_id, data.student_id, timestamp):
                 raise HTTPException(409, "Event ID already used for different attendance data.")
             return {"event_id": data.event_id, "accepted": True, "duplicate": True}
         lesson = db.execute("SELECT opened,closed FROM lessons WHERE id=? AND grade=? AND is_demo=0",
                             (data.lesson_id, device["grade"])).fetchone()
         if not lesson:
             raise HTTPException(409, "No matching lesson for this camera.")
-        if detected < datetime.fromisoformat(lesson["opened"]) or detected > datetime.now() + timedelta(minutes=2) or (lesson["closed"] and detected > datetime.fromisoformat(lesson["closed"])):
+        if detected < parse_utc(lesson["opened"]) or detected > utc_now() + timedelta(minutes=2) or (lesson["closed"] and detected > parse_utc(lesson["closed"])):
             raise HTTPException(409, "Detection time is outside the lesson.")
         student = db.execute("SELECT 1 FROM students WHERE id=? AND grade=? AND active=1",
                              (data.student_id, device["grade"])).fetchone()
@@ -1189,7 +1255,7 @@ def device_attendance(data: DeviceAttendance, request: Request):
         db.execute("INSERT INTO device_attendance_events VALUES(?,?,?,?,?)",
                    (device["id"], data.event_id, data.lesson_id, data.student_id, timestamp))
         db.execute("UPDATE camera_devices SET last_seen=? WHERE id=?",
-                   (datetime.now().isoformat(), device["id"]))
+                   (utc_iso(utc_now()), device["id"]))
     return {"event_id": data.event_id, "accepted": True, "duplicate": False, **result}
 
 
@@ -1197,11 +1263,11 @@ def device_attendance(data: DeviceAttendance, request: Request):
 def current_device_lesson(request: Request):
     with database() as db:
         device = authenticate_device(request,db)
-        lesson = db.execute("SELECT id,title FROM lessons WHERE grade=? AND closed IS NULL AND is_demo=0",
+        lesson = db.execute("SELECT id,title,opened,grace_minutes FROM lessons WHERE grade=? AND closed IS NULL AND is_demo=0",
                             (device["grade"],)).fetchone()
         db.execute("UPDATE camera_devices SET last_seen=? WHERE id=?",
-                   (datetime.now().isoformat(),device["id"]))
-    return {"lesson":dict(lesson) if lesson else None}
+                   (utc_iso(utc_now()),device["id"]))
+    return {"lesson":{**dict(lesson),"opened":utc_iso(lesson["opened"])} if lesson else None}
 
 
 def device_lesson(db, device, lesson_id):
