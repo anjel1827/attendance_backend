@@ -118,6 +118,30 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(self.post_event().status_code, 200)
         self.assertEqual(self.post_event(event_id='event-2', detected_at=(self.detected+timedelta(seconds=2)).isoformat()).status_code, 409)
 
+    def test_presentation_records_cannot_be_viewed_or_checked_in(self):
+        self.assertEqual(self.client.post('/api/login', json={'username':'admin','password':'test-admin-password'}).status_code, 200)
+        opened = (self.detected.astimezone().replace(tzinfo=None) - timedelta(minutes=15)).isoformat()
+        closed = self.detected.astimezone().replace(tzinfo=None).isoformat()
+        day = opened[:10]
+        with self.api.database() as db:
+            db.execute('INSERT INTO lessons(id,title,grade,teacher,opened,closed,is_demo) VALUES(2,?,?,?,?,?,1)', ('Old presentation','A','teacher',opened,closed))
+            db.execute('INSERT INTO lesson_roster(lesson,student,arrived) VALUES(2,?,?)', ('s1',closed))
+            db.execute('INSERT INTO lessons(id,title,grade,teacher,opened,is_demo) VALUES(3,?,?,?,?,1)', ('Open presentation','B','teacher',opened))
+            db.execute('INSERT INTO lesson_roster(lesson,student) VALUES(3,?)', ('s2',))
+            db.execute('INSERT INTO camera_devices(name,grade,secret_hash) VALUES(?,?,?)', ('Pi B','B',self.api.token_hash('b'*43)))
+        lessons = self.client.get('/api/lessons', params={'day':day,'demo':'true'}).json()['lessons']
+        self.assertEqual([lesson['id'] for lesson in lessons], [1])
+        calendar = self.client.get('/api/attendance-calendar', params={'month':day,'demo':'true'}).json()
+        self.assertEqual(sum(row['lessons'] for row in calendar), 1)
+        self.assertEqual(self.client.get('/api/lesson-totals?demo=true').json(), [])
+        self.assertNotIn('demo_day', self.client.get('/api/dashboard').json())
+        self.assertEqual(self.client.post('/api/lessons/2/close').status_code, 404)
+        headers = {'Authorization':'Bearer '+'b'*43}
+        self.assertIsNone(self.client.get('/api/device/lesson', headers=headers).json()['lesson'])
+        self.assertEqual(self.client.post('/api/device/lessons/3/check-in', headers=headers, json={'image':'invalid'}).status_code, 409)
+        with self.api.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM lessons WHERE is_demo=1').fetchone()[0], 2)
+
 
 class AdminConfigTests(unittest.TestCase):
     def test_temporary_http_origin_requires_explicit_opt_in(self):

@@ -683,13 +683,7 @@ def dashboard(request: Request, day: date | None = None):
                    OR (?='teacher' AND s.grade=?) OR (?='student' AND s.id=?))
             ORDER BY a.arrival,s.name
         """, (day_text, role, role, username, role, scope, role, scope)).fetchall()
-        visibility,params = lesson_visibility(role,scope,username)
-        demo_day = db.execute(f"""
-            SELECT max(substr(l.opened,1,10)) FROM lessons l
-            JOIN lesson_roster r ON r.lesson=l.id JOIN students s ON s.id=r.student
-            WHERE l.is_demo=1 AND {visibility}
-        """,params).fetchone()[0]
-    return {"role": role, "username": username, "demo_day":demo_day, "day": day_text, "today": current.date().isoformat(), "cutoff": cutoff, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
+    return {"role": role, "username": username, "day": day_text, "today": current.date().isoformat(), "cutoff": cutoff, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
 
 
 class Cutoff(BaseModel):
@@ -776,17 +770,14 @@ def lesson_visibility(role, scope, user):
     """, (role, role, scope, user, role, scope, role, user)
 
 
-DEMO_LATE_SQL = "(l.is_demo=1 AND unixepoch(r.arrived)-unixepoch(l.opened)>600)"
-
-
 def lesson_status(row):
     if row["arrived"]:
-        return "Late" if row["late"] else "Present"
+        return "Present"
     return "Absent" if row["closed"] else "Pending"
 
 
 @app.get("/api/subject-report")
-def subject_report(request: Request, demo: bool = False):
+def subject_report(request: Request):
     user, role, scope = account(request)
     if role not in {"teacher", "student", "parent"}:
         return []
@@ -795,7 +786,7 @@ def subject_report(request: Request, demo: bool = False):
     visibility, params = lesson_visibility(role, scope, user)
     with database() as db:
         students = db.execute("""
-            SELECT id,name,grade FROM students WHERE active=1 AND
+            SELECT id,name,grade FROM students WHERE active=1 AND grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27') AND
             ((?='teacher' AND grade=?) OR (?='student' AND id=?) OR (?='parent' AND guardian=?))
             ORDER BY name
         """, (role,scope,role,scope,role,user)).fetchall()
@@ -813,9 +804,9 @@ def subject_report(request: Request, demo: bool = False):
             SELECT s.id,coalesce(nullif(l.subject,''),lower(trim(l.title))) AS subject,
                    l.opened,r.arrived FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
             JOIN students s ON s.id=r.student
-            WHERE l.is_demo=? AND l.closed IS NOT NULL AND s.active=1 AND {visibility}
+            WHERE l.is_demo=0 AND l.closed IS NOT NULL AND s.active=1 AND {visibility}
             ORDER BY l.opened DESC
-        """,(int(demo),*params))
+        """,params)
         for row in rows:
             if row["id"] not in reports:
                 continue
@@ -831,7 +822,7 @@ def subject_report(request: Request, demo: bool = False):
 
 
 @app.get("/api/attendance-calendar")
-def attendance_calendar(request: Request, month: date, demo: bool = False):
+def attendance_calendar(request: Request, month: date):
     user,role,scope=account(request)
     first=month.replace(day=1)
     next_month=date(first.year+(first.month==12),1 if first.month==12 else first.month+1,1)
@@ -840,35 +831,35 @@ def attendance_calendar(request: Request, month: date, demo: bool = False):
         rows=db.execute(f"""
             SELECT substr(l.opened,1,10) AS day,count(DISTINCT l.id) AS lessons,
                    count(r.arrived) AS present,
-                   count(*) FILTER (WHERE {DEMO_LATE_SQL}) AS late,
+                   0 AS late,
                    sum(CASE WHEN r.arrived IS NULL AND l.closed IS NOT NULL THEN 1 ELSE 0 END) AS absent,
                    sum(CASE WHEN r.arrived IS NULL AND l.closed IS NULL THEN 1 ELSE 0 END) AS pending
             FROM lessons l JOIN lesson_roster r ON r.lesson=l.id JOIN students s ON s.id=r.student
-            WHERE l.opened>=? AND l.opened<? AND l.is_demo=? AND {visibility}
+            WHERE l.opened>=? AND l.opened<? AND l.is_demo=0 AND {visibility}
             GROUP BY substr(l.opened,1,10) ORDER BY day
-        """,(first.isoformat(),next_month.isoformat(),int(demo),*params)).fetchall()
+        """,(first.isoformat(),next_month.isoformat(),*params)).fetchall()
     return [dict(row) for row in rows]
 
 
 @app.get("/api/lessons")
-def lessons(request: Request, day: date | None = None, demo: bool = False):
+def lessons(request: Request, day: date | None = None):
     user, role, scope = account(request)
     day = day or date.today()
     visibility, parameters = lesson_visibility(role, scope, user)
     with database() as db:
         rows = db.execute(f"""
             SELECT l.id,l.title,l.grade,l.teacher,l.opened,l.closed,
-                   s.id AS student,s.name,r.arrived,l.is_demo,{DEMO_LATE_SQL} AS late
+                   s.id AS student,s.name,r.arrived
             FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
             JOIN students s ON s.id=r.student
-            WHERE l.is_demo=? AND substr(l.opened,1,10)=? AND {visibility}
+            WHERE l.is_demo=0 AND substr(l.opened,1,10)=? AND {visibility}
             ORDER BY l.opened DESC,l.id DESC,s.name
-        """, (int(demo),day.isoformat(), *parameters)).fetchall()
+        """, (day.isoformat(), *parameters)).fetchall()
     grouped = {}
     for row in rows:
         item = grouped.setdefault(row["id"], {
             "id":row["id"], "title":row["title"], "grade":row["grade"],
-            "opened":row["opened"], "closed":row["closed"], "is_demo":bool(row["is_demo"]),
+            "opened":row["opened"], "closed":row["closed"],
             "editable":role=="admin" or (role=="teacher" and row["teacher"]==user),
             "students":[]
         })
@@ -903,24 +894,24 @@ def open_lesson(data: LessonInput, request: Request):
 
 
 @app.get("/api/lesson-totals")
-def lesson_totals(request: Request, demo: bool = False):
+def lesson_totals(request: Request):
     user, role, scope = account(request)
     visibility, parameters = lesson_visibility(role,scope,user)
     with database() as db:
         rows=db.execute(f"""
             SELECT s.id,s.name,s.grade,count(*) AS lessons,
                    sum(CASE WHEN r.arrived IS NOT NULL THEN 1 ELSE 0 END) AS present,
-                   count(*) FILTER (WHERE {DEMO_LATE_SQL}) AS late
+                   0 AS late
             FROM lesson_roster r JOIN lessons l ON l.id=r.lesson JOIN students s ON s.id=r.student
-            WHERE l.closed IS NOT NULL AND l.is_demo=? AND {visibility}
+            WHERE l.closed IS NOT NULL AND l.is_demo=0 AND {visibility}
             GROUP BY s.id,s.name,s.grade ORDER BY s.name
-        """,(int(demo),*parameters)).fetchall()
+        """,parameters).fetchall()
     return [{**dict(row), "absent":row["lessons"]-row["present"]} for row in rows]
 
 
 def editable_lesson(db, lesson_id, request):
     user, role, scope = account(request)
-    lesson = db.execute("SELECT * FROM lessons WHERE id=?",(lesson_id,)).fetchone()
+    lesson = db.execute("SELECT * FROM lessons WHERE id=? AND is_demo=0",(lesson_id,)).fetchone()
     if not lesson or not (role=="admin" or (role=="teacher" and lesson["teacher"]==user and lesson["grade"]==scope and (lesson["subject"] or lesson["title"].strip().lower()) in teacher_subjects(user))):
         raise HTTPException(404, "Lesson not found.")
     if lesson["closed"]:
@@ -971,7 +962,7 @@ def clear_lesson_arrival(lesson_id: int, student_id: str, request: Request):
 
 
 @app.get("/api/lessons/{lesson_id}/export")
-def export_lesson(lesson_id: int, request: Request, demo: bool = False):
+def export_lesson(lesson_id: int, request: Request):
     from openpyxl import Workbook
 
     user, role, scope = account(request)
@@ -980,12 +971,12 @@ def export_lesson(lesson_id: int, request: Request, demo: bool = False):
     visibility, params = lesson_visibility(role, scope, user)
     with database() as db:
         rows = db.execute(f"""
-            SELECT l.title,l.grade,l.opened,l.closed,s.id,s.name,r.arrived,l.is_demo,{DEMO_LATE_SQL} AS late
+            SELECT l.title,l.grade,l.opened,l.closed,s.id,s.name,r.arrived
             FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
             JOIN students s ON s.id=r.student
-            WHERE l.is_demo=? AND l.id=? AND {visibility}
+            WHERE l.is_demo=0 AND l.id=? AND {visibility}
             ORDER BY s.name
-        """,(int(demo),lesson_id,*params)).fetchall()
+        """,(lesson_id,*params)).fetchall()
     if not rows:
         raise HTTPException(404,"Lesson not found.")
     book = Workbook()
@@ -994,7 +985,7 @@ def export_lesson(lesson_id: int, request: Request, demo: bool = False):
     sheet.append(["Lesson","Class","Opened","Closed","Student ID","Student","Arrival","Status","Record type"])
     for row in rows:
         status = lesson_status(row)
-        sheet.append([row[key] for key in ("title","grade","opened","closed","id","name","arrived")]+[status,"TEST DATA" if row["is_demo"] else "Live"])
+        sheet.append([row[key] for key in ("title","grade","opened","closed","id","name","arrived")]+[status,"Live"])
         for cell in sheet[sheet.max_row]:
             if isinstance(cell.value,str):
                 cell.data_type = "s"
@@ -1181,7 +1172,7 @@ def device_attendance(data: DeviceAttendance, request: Request):
 def current_device_lesson(request: Request):
     with database() as db:
         device = authenticate_device(request,db)
-        lesson = db.execute("SELECT id,title FROM lessons WHERE grade=? AND closed IS NULL",
+        lesson = db.execute("SELECT id,title FROM lessons WHERE grade=? AND closed IS NULL AND is_demo=0",
                             (device["grade"],)).fetchone()
         db.execute("UPDATE camera_devices SET last_seen=? WHERE id=?",
                    (datetime.now().isoformat(),device["id"]))
@@ -1189,7 +1180,7 @@ def current_device_lesson(request: Request):
 
 
 def device_lesson(db, device, lesson_id):
-    lesson = db.execute("SELECT 1 FROM lessons WHERE id=? AND grade=? AND closed IS NULL",
+    lesson = db.execute("SELECT 1 FROM lessons WHERE id=? AND grade=? AND closed IS NULL AND is_demo=0",
                         (lesson_id,device["grade"])).fetchone()
     if not lesson:
         raise HTTPException(409,"No matching open lesson for this camera.")
