@@ -56,6 +56,9 @@ class DeviceApiTests(unittest.TestCase):
         return self.client.post('/api/device/attendance', headers=self.headers, json=self.event(**overrides))
 
     def test_snapshot_scope_and_version(self):
+        login = self.client.post('/api/login', json={'username': 'admin', 'password': 'test-admin-password'})
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(self.client.get('/api/camera-devices').json()[0]['sync_status'], 'not_synced')
         snapshot = self.get_snapshot()
         self.assertEqual(snapshot['model'], 'buffalo_sc')
         self.assertEqual(snapshot['dimensions'], 512)
@@ -65,10 +68,12 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(unchanged.json(), {'version': snapshot['version'], 'changed': False})
         ack = self.client.post('/api/device/sync/ack', headers=self.headers, json={'version':snapshot['version']})
         self.assertEqual(ack.status_code, 200, ack.text)
+        self.assertEqual(self.client.get('/api/camera-devices').json()[0]['sync_status'], 'synced')
         with self.api.database() as db:
             self.assertEqual(db.execute('SELECT synced_version FROM camera_devices').fetchone()[0], snapshot['version'])
             db.execute('UPDATE students SET name=? WHERE id=?', ('Renamed','s1'))
         self.assertNotEqual(self.get_snapshot()['version'], snapshot['version'])
+        self.assertEqual(self.client.get('/api/camera-devices').json()[0]['sync_status'], 'pending')
         self.assertEqual(self.client.post('/api/device/sync/ack', headers=self.headers, json={'version':snapshot['version']}).status_code, 409)
         renamed = self.get_snapshot()
         with self.api.database() as db:

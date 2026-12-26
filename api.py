@@ -1014,9 +1014,20 @@ class CameraDevice(BaseModel):
 def list_devices(request: Request):
     account(request, True)
     with database() as db:
-        return [dict(row) for row in db.execute(
+        db.execute("BEGIN")
+        devices = [dict(row) for row in db.execute(
             "SELECT id,name,grade,last_seen,synced_version,synced_at FROM camera_devices WHERE revoked=0 ORDER BY id"
         )]
+        versions = {}
+        for device in devices:
+            grade = device["grade"]
+            if grade not in versions:
+                versions[grade] = embedding_snapshot(db, grade)["version"]
+            device["sync_status"] = (
+                "not_synced" if device["synced_version"] is None else
+                "synced" if device["synced_version"] == versions[grade] else "pending"
+            )
+        return devices
 
 
 @app.post("/api/camera-devices")
