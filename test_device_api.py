@@ -120,6 +120,32 @@ class DeviceApiTests(unittest.TestCase):
 
 
 class AdminConfigTests(unittest.TestCase):
+    def test_temporary_http_origin_requires_explicit_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            origin = 'http://192.0.2.10'
+            settings = {'LIVETRACE_DB': str(Path(directory) / 'http.db'),
+                        'LIVETRACE_ADMIN_EMAIL': 'admin',
+                        'LIVETRACE_ADMIN_PASSWORD': 'test-http-password',
+                        'LIVETRACE_PUBLIC_ORIGIN': origin}
+
+            def load_backend(allow_http):
+                with patch.dict(os.environ, {**settings, 'LIVETRACE_ALLOW_INSECURE_HTTP': allow_http}):
+                    spec = importlib.util.spec_from_file_location('http_config_backend', Path(__file__).with_name('api.py'))
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+
+            with self.assertRaises(RuntimeError):
+                load_backend('0')
+            backend = load_backend('1')
+            with TestClient(backend.app, base_url=origin) as client:
+                payload = {'username':'admin','password':'test-http-password'}
+                self.assertEqual(client.post('/api/login', json=payload, headers={'Origin':'http://192.0.2.11'}).status_code, 403)
+                response = client.post('/api/login', json=payload, headers={'Origin':origin})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertNotIn('Secure', response.headers['set-cookie'])
+                self.assertEqual(client.get('/api/accounts').status_code, 200)
+
     def test_configured_email_and_password_survive_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             database = str(Path(directory) / 'admin.db')

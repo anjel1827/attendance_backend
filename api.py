@@ -33,10 +33,12 @@ DATABASE = Path(os.environ.get("LIVETRACE_DB", ROOT / "live_trace.db"))
 app = FastAPI(title="Live Trace")
 sessions = {}
 PUBLIC_ORIGIN = os.environ.get("LIVETRACE_PUBLIC_ORIGIN", "").rstrip("/")
+ALLOW_INSECURE_HTTP = os.environ.get("LIVETRACE_ALLOW_INSECURE_HTTP", "") == "1"
 if PUBLIC_ORIGIN:
     parsed = urlsplit(PUBLIC_ORIGIN)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
-        raise RuntimeError("LIVETRACE_PUBLIC_ORIGIN must be a public HTTPS origin.")
+    allowed_schemes = {"https", "http"} if ALLOW_INSECURE_HTTP else {"https"}
+    if parsed.scheme not in allowed_schemes or not parsed.hostname or parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise RuntimeError("LIVETRACE_PUBLIC_ORIGIN must be HTTPS, or HTTP with LIVETRACE_ALLOW_INSECURE_HTTP=1.")
 model_lock = Lock()
 pipeline = None
 
@@ -251,7 +253,7 @@ def login(data: Login, response: Response):
         raise HTTPException(401, "Wrong username or password.")
     token = secrets.token_urlsafe(32)
     sessions[token] = (user["username"], user["role"], datetime.now().timestamp() + 28800)
-    response.set_cookie("live_trace_session", token, httponly=True, samesite="strict", secure=bool(PUBLIC_ORIGIN), max_age=28800)
+    response.set_cookie("live_trace_session", token, httponly=True, samesite="strict", secure=PUBLIC_ORIGIN.startswith("https://"), max_age=28800)
     return {"role": user["role"]}
 
 
