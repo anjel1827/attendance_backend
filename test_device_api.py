@@ -1,0 +1,114 @@
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+
+class DeviceApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        os.environ['LIVETRACE_DB'] = str(Path(cls.temp.name) / 'test.db')
+        os.environ['LIVETRACE_ADMIN_PASSWORD'] = 'test-admin-password'
+        import api
+        cls.api = api
+        cls.client = TestClient(api.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.close()
+        cls.temp.cleanup()
+
+    def setUp(self):
+        api = self.api
+        self.token = 'a' * 43
+        self.headers = {'Authorization': 'Bearer ' + self.token}
+        self.detected = datetime.now(timezone.utc) - timedelta(seconds=5)
+        opened = (self.detected.astimezone().replace(tzinfo=None) - timedelta(minutes=5)).isoformat()
+        vector = np.zeros(512, dtype=np.float32)
+        vector[0] = 1
+        with api.database() as db:
+            for table in ('device_attendance_events', 'lesson_roster', 'lessons', 'camera_devices', 'vectors', 'photos', 'students'):
+                db.execute(f'DELETE FROM {table}')
+            db.executemany('INSERT INTO students VALUES(?,?,?,?,?,1)', [
+                ('s1', 'First', 'A', None, '2026-12-26'),
+                ('s2', 'Other class', 'B', None, '2026-12-26'),
+                ('s3', 'No roster', 'A', None, '2026-12-26'),
+            ])
+            db.executemany('INSERT INTO vectors VALUES(?,?)', [(s, vector.tobytes()) for s in ('s1','s2','s3')])
+            db.execute('INSERT INTO camera_devices(name,grade,secret_hash) VALUES(?,?,?)', ('Pi','A',api.token_hash(self.token)))
+            db.execute('INSERT INTO lessons(id,title,grade,teacher,opened) VALUES(1,?,?,?,?)', ('Math','A','teacher',opened))
+            db.execute('INSERT INTO lesson_roster(lesson,student) VALUES(1,?)', ('s1',))
+
+    def get_snapshot(self):
+        response = self.client.get('/api/device/embeddings', headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def event(self, **overrides):
+        return {'event_id':'event-1', 'lesson_id':1, 'student_id':'s1', 'detected_at':self.detected.isoformat(), **overrides}
+
+    def post_event(self, **overrides):
+        return self.client.post('/api/device/attendance', headers=self.headers, json=self.event(**overrides))
+
+    def test_snapshot_scope_and_version(self):
+        snapshot = self.get_snapshot()
+        self.assertEqual(snapshot['model'], 'buffalo_sc')
+        self.assertEqual(snapshot['dimensions'], 512)
+        self.assertEqual([s['student_id'] for s in snapshot['students']], ['s1','s3'])
+        self.assertEqual(len(snapshot['students'][0]['embeddings'][0]), 512)
+        unchanged = self.client.get('/api/device/embeddings', headers=self.headers, params={'version': snapshot['version']})
+        self.assertEqual(unchanged.json(), {'version': snapshot['version'], 'changed': False})
+        ack = self.client.post('/api/device/sync/ack', headers=self.headers, json={'version':snapshot['version']})
+        self.assertEqual(ack.status_code, 200, ack.text)
+        with self.api.database() as db:
+            self.assertEqual(db.execute('SELECT synced_version FROM camera_devices').fetchone()[0], snapshot['version'])
+            db.execute('UPDATE students SET name=? WHERE id=?', ('Renamed','s1'))
+        self.assertNotEqual(self.get_snapshot()['version'], snapshot['version'])
+        self.assertEqual(self.client.post('/api/device/sync/ack', headers=self.headers, json={'version':snapshot['version']}).status_code, 409)
+        renamed = self.get_snapshot()
+        with self.api.database() as db:
+            vector = np.zeros(512, dtype=np.float32)
+            vector[1] = 1
+            db.execute('UPDATE vectors SET data=? WHERE student=?', (vector.tobytes(), 's1'))
+        refreshed = self.get_snapshot()
+        self.assertNotEqual(refreshed['version'], renamed['version'])
+        self.assertEqual(refreshed['students'][0]['embeddings'][0][1], 1)
+        with self.api.database() as db:
+            db.execute('UPDATE students SET active=0 WHERE id=?', ('s1',))
+        self.assertEqual([s['student_id'] for s in self.get_snapshot()['students']], ['s3'])
+
+    def test_attendance_and_idempotency(self):
+        first = self.post_event()
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertFalse(first.json()['duplicate'])
+        self.assertTrue(self.post_event().json()['duplicate'])
+        self.assertEqual(self.post_event(student_id='s3').status_code, 409)
+        with self.api.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM device_attendance_events').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT arrived FROM lesson_roster').fetchone()[0], self.detected.astimezone().replace(tzinfo=None).isoformat())
+
+    def test_scope_and_device_auth(self):
+        self.assertEqual(self.client.get('/api/device/embeddings').status_code, 401)
+        self.assertEqual(self.client.post('/api/device/attendance', json=self.event()).status_code, 401)
+        self.assertEqual(self.post_event(student_id='s2').status_code, 404)
+        self.assertEqual(self.post_event(student_id='s3').status_code, 404)
+        self.assertEqual(self.post_event(lesson_id=999).status_code, 409)
+        with self.api.database() as db:
+            db.execute('UPDATE camera_devices SET revoked=1')
+        self.assertEqual(self.client.get('/api/device/embeddings', headers=self.headers).status_code, 401)
+
+    def test_offline_event_for_closed_lesson(self):
+        closed = (self.detected.astimezone().replace(tzinfo=None) + timedelta(seconds=1)).isoformat()
+        with self.api.database() as db:
+            db.execute('UPDATE lessons SET closed=? WHERE id=1', (closed,))
+        self.assertEqual(self.post_event().status_code, 200)
+        self.assertEqual(self.post_event(event_id='event-2', detected_at=(self.detected+timedelta(seconds=2)).isoformat()).status_code, 409)
+
+
+if __name__ == '__main__':
+    unittest.main()

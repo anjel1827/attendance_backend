@@ -94,6 +94,12 @@ with database() as db:
             lesson INTEGER REFERENCES lessons(id), student TEXT REFERENCES students(id),
             arrived TEXT, PRIMARY KEY(lesson,student)
         );
+        CREATE TABLE IF NOT EXISTS device_attendance_events (
+            device INTEGER NOT NULL REFERENCES camera_devices(id),
+            event_id TEXT NOT NULL, lesson INTEGER NOT NULL REFERENCES lessons(id),
+            student TEXT NOT NULL REFERENCES students(id), detected_at TEXT NOT NULL,
+            PRIMARY KEY(device,event_id)
+        );
         CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, cutoff TEXT NOT NULL);
         INSERT OR IGNORE INTO settings VALUES(1,'08:00');
     """)
@@ -107,6 +113,8 @@ with database() as db:
         ("accounts", "enabled", "INTEGER NOT NULL DEFAULT 1"),
         ("invitations", "role", "TEXT NOT NULL DEFAULT 'parent'"),
         ("invitations", "scope", "TEXT NOT NULL DEFAULT ''"),
+        ("camera_devices", "synced_version", "TEXT"),
+        ("camera_devices", "synced_at", "TEXT"),
     )
     for table, column, definition in migrations:
         if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
@@ -911,7 +919,7 @@ def close_lesson(lesson_id: int, request: Request):
     return {}
 
 
-def mark_lesson_arrival(db, lesson_id, student_id):
+def mark_lesson_arrival(db, lesson_id, student_id, detected_at=None):
     row = db.execute("""
         SELECT s.name,r.arrived FROM lesson_roster r JOIN students s ON s.id=r.student
         WHERE r.lesson=? AND r.student=?
@@ -921,7 +929,7 @@ def mark_lesson_arrival(db, lesson_id, student_id):
     if row["arrived"]:
         return {"message":f"{row['name']} was already marked present."}
     db.execute("UPDATE lesson_roster SET arrived=? WHERE lesson=? AND student=?",
-               (datetime.now().isoformat(),lesson_id,student_id))
+               (detected_at or datetime.now().isoformat(),lesson_id,student_id))
     return {"message":f"{row['name']} marked present."}
 
 
@@ -1007,7 +1015,7 @@ def list_devices(request: Request):
     account(request, True)
     with database() as db:
         return [dict(row) for row in db.execute(
-            "SELECT id,name,grade,last_seen FROM camera_devices WHERE revoked=0 ORDER BY id"
+            "SELECT id,name,grade,last_seen,synced_version,synced_at FROM camera_devices WHERE revoked=0 ORDER BY id"
         )]
 
 
@@ -1043,6 +1051,101 @@ def authenticate_device(request, db):
     if not device:
         raise HTTPException(401,"Device authentication required.")
     return device
+
+
+EMBEDDING_MODEL = "buffalo_sc"
+EMBEDDING_DIMENSIONS = 512
+
+
+def embedding_snapshot(db, grade):
+    rows = db.execute("""
+        SELECT s.id,s.name,v.data FROM students s
+        JOIN vectors v ON v.student=s.id
+        WHERE s.active=1 AND s.grade=? ORDER BY s.id,v.rowid
+    """, (grade,)).fetchall()
+    students = {}
+    for row in rows:
+        vector = np.frombuffer(row["data"], dtype=np.float32)
+        if vector.size != EMBEDDING_DIMENSIONS or not np.isfinite(vector).all():
+            raise HTTPException(500, "Invalid stored face template.")
+        student = students.setdefault(row["id"], {
+            "student_id": row["id"], "name": row["name"], "embeddings": []
+        })
+        student["embeddings"].append(vector.tolist())
+    snapshot = {"model": EMBEDDING_MODEL, "dimensions": EMBEDDING_DIMENSIONS,
+                "grade": grade, "students": list(students.values())}
+    version = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"version": version, **snapshot}
+
+
+@app.get("/api/device/embeddings")
+def device_embeddings(request: Request, version: str | None = None):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        device = authenticate_device(request, db)
+        snapshot = embedding_snapshot(db, device["grade"])
+        db.execute("UPDATE camera_devices SET last_seen=? WHERE id=?",
+                   (datetime.now().isoformat(), device["id"]))
+    if version == snapshot["version"]:
+        return {"version": version, "changed": False}
+    return {"changed": True, **snapshot}
+
+
+class SyncAck(BaseModel):
+    version: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+
+@app.post("/api/device/sync/ack")
+def acknowledge_device_sync(data: SyncAck, request: Request):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        device = authenticate_device(request, db)
+        if embedding_snapshot(db, device["grade"])["version"] != data.version:
+            raise HTTPException(409, "Face templates changed. Synchronize again.")
+        now = datetime.now().isoformat()
+        db.execute("UPDATE camera_devices SET synced_version=?,synced_at=?,last_seen=? WHERE id=?",
+                   (data.version, now, now, device["id"]))
+    return {"version": data.version, "synced_at": now}
+
+
+class DeviceAttendance(BaseModel):
+    event_id: str = Field(min_length=1, max_length=100)
+    lesson_id: int = Field(gt=0)
+    student_id: str = Field(min_length=1, max_length=40)
+    detected_at: datetime
+
+
+@app.post("/api/device/attendance")
+def device_attendance(data: DeviceAttendance, request: Request):
+    if data.detected_at.tzinfo is None:
+        raise HTTPException(422, "detected_at must include a timezone.")
+    detected = data.detected_at.astimezone().replace(tzinfo=None)
+    timestamp = detected.isoformat()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        device = authenticate_device(request, db)
+        previous = db.execute("SELECT lesson,student,detected_at FROM device_attendance_events WHERE device=? AND event_id=?",
+                              (device["id"], data.event_id)).fetchone()
+        if previous:
+            if (previous["lesson"], previous["student"], previous["detected_at"]) != (data.lesson_id, data.student_id, timestamp):
+                raise HTTPException(409, "Event ID already used for different attendance data.")
+            return {"event_id": data.event_id, "accepted": True, "duplicate": True}
+        lesson = db.execute("SELECT opened,closed FROM lessons WHERE id=? AND grade=? AND is_demo=0",
+                            (data.lesson_id, device["grade"])).fetchone()
+        if not lesson:
+            raise HTTPException(409, "No matching lesson for this camera.")
+        if detected < datetime.fromisoformat(lesson["opened"]) or detected > datetime.now() + timedelta(minutes=2) or (lesson["closed"] and detected > datetime.fromisoformat(lesson["closed"])):
+            raise HTTPException(409, "Detection time is outside the lesson.")
+        student = db.execute("SELECT 1 FROM students WHERE id=? AND grade=? AND active=1",
+                             (data.student_id, device["grade"])).fetchone()
+        if not student:
+            raise HTTPException(404, "Active student not found for this camera.")
+        result = mark_lesson_arrival(db, data.lesson_id, data.student_id, timestamp)
+        db.execute("INSERT INTO device_attendance_events VALUES(?,?,?,?,?)",
+                   (device["id"], data.event_id, data.lesson_id, data.student_id, timestamp))
+        db.execute("UPDATE camera_devices SET last_seen=? WHERE id=?",
+                   (datetime.now().isoformat(), device["id"]))
+    return {"event_id": data.event_id, "accepted": True, "duplicate": False, **result}
 
 
 @app.get("/api/device/lesson")
