@@ -1,8 +1,10 @@
 import os
+import importlib.util
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -14,6 +16,8 @@ class DeviceApiTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         os.environ['LIVETRACE_DB'] = str(Path(cls.temp.name) / 'test.db')
         os.environ['LIVETRACE_ADMIN_PASSWORD'] = 'test-admin-password'
+        os.environ['LIVETRACE_ADMIN_EMAIL'] = 'admin'
+        os.environ['LIVETRACE_PUBLIC_ORIGIN'] = ''
         import api
         cls.api = api
         cls.client = TestClient(api.app)
@@ -113,6 +117,34 @@ class DeviceApiTests(unittest.TestCase):
             db.execute('UPDATE lessons SET closed=? WHERE id=1', (closed,))
         self.assertEqual(self.post_event().status_code, 200)
         self.assertEqual(self.post_event(event_id='event-2', detected_at=(self.detected+timedelta(seconds=2)).isoformat()).status_code, 409)
+
+
+class AdminConfigTests(unittest.TestCase):
+    def test_configured_email_and_password_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = str(Path(directory) / 'admin.db')
+
+            def load_backend(password):
+                with patch.dict(os.environ, {'LIVETRACE_DB': database,
+                                             'LIVETRACE_ADMIN_EMAIL': 'Owner@example.com',
+                                             'LIVETRACE_ADMIN_PASSWORD': password,
+                                             'LIVETRACE_PUBLIC_ORIGIN': ''}):
+                    spec = importlib.util.spec_from_file_location('admin_config_backend', Path(__file__).with_name('api.py'))
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+
+            first = load_backend('first-password')
+            with TestClient(first.app) as client:
+                login = client.post('/api/login', json={'username':'OWNER@example.com','password':'first-password'})
+                self.assertEqual(login.status_code, 200, login.text)
+                self.assertTrue(client.get('/api/accounts').json()[0]['protected'])
+                self.assertEqual(client.patch('/api/accounts/owner@example.com', json={'enabled':False}).status_code, 403)
+            second = load_backend('rotated-password')
+            with TestClient(second.app) as client:
+                self.assertEqual(client.post('/api/login', json={'username':'owner@example.com','password':'first-password'}).status_code, 401)
+                self.assertEqual(client.post('/api/login', json={'username':'owner@example.com','password':'rotated-password'}).status_code, 200)
+                self.assertEqual(len(client.get('/api/accounts').json()), 1)
 
 
 if __name__ == '__main__':

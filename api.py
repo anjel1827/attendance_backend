@@ -22,8 +22,13 @@ import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from werkzeug.security import check_password_hash, generate_password_hash
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env", override=False)
+PRIMARY_ADMIN = os.environ.get("LIVETRACE_ADMIN_EMAIL", "admin").strip().lower()
+if PRIMARY_ADMIN != "admin" and (len(PRIMARY_ADMIN) > 100 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", PRIMARY_ADMIN)):
+    raise RuntimeError("LIVETRACE_ADMIN_EMAIL must be a valid email address.")
 DATABASE = Path(os.environ.get("LIVETRACE_DB", ROOT / "live_trace.db"))
 app = FastAPI(title="Live Trace")
 sessions = {}
@@ -121,10 +126,21 @@ with database() as db:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     password = os.environ.get("LIVETRACE_ADMIN_PASSWORD")
     if password:
-        db.execute("INSERT OR IGNORE INTO accounts(username,password,role) VALUES(?, ?, 'admin')",
-                   ("admin", generate_password_hash(password)))
-    if not db.execute("SELECT 1 FROM accounts WHERE role='admin'").fetchone():
-        raise RuntimeError("Set LIVETRACE_ADMIN_PASSWORD before the first launch.")
+        if len(password) < 10:
+            raise RuntimeError("LIVETRACE_ADMIN_PASSWORD must contain at least 10 characters.")
+        existing = db.execute("SELECT role,password FROM accounts WHERE username=?", (PRIMARY_ADMIN,)).fetchone()
+        if existing and existing["role"] != "admin":
+            raise RuntimeError("Configured primary admin email is already assigned to a non-admin account.")
+        if existing is None:
+            db.execute("INSERT INTO accounts(username,password,role) VALUES(?, ?, 'admin')",
+                       (PRIMARY_ADMIN, generate_password_hash(password)))
+        elif not check_password_hash(existing["password"], password):
+            db.execute("UPDATE accounts SET password=?,enabled=1 WHERE username=?",
+                       (generate_password_hash(password), PRIMARY_ADMIN))
+        else:
+            db.execute("UPDATE accounts SET enabled=1 WHERE username=?", (PRIMARY_ADMIN,))
+    if not db.execute("SELECT 1 FROM accounts WHERE username=? AND role='admin' AND enabled=1", (PRIMARY_ADMIN,)).fetchone():
+        raise RuntimeError("Set LIVETRACE_ADMIN_PASSWORD for the configured primary administrator.")
 
 
 @app.middleware("http")
@@ -187,7 +203,7 @@ def teacher_subjects(username):
 def accounts(request: Request):
     account(request, True)
     with database() as db:
-        return [dict(row) for row in db.execute(
+        return [{**dict(row), "protected": row["username"] == PRIMARY_ADMIN} for row in db.execute(
             "SELECT username,role,scope,subjects,enabled FROM accounts ORDER BY role,username"
         )]
 
@@ -207,7 +223,7 @@ def update_access(username: str, data: AccessUpdate, request: Request):
         user = db.execute("SELECT role,scope,subjects,enabled FROM accounts WHERE username=?", (username,)).fetchone()
         if not user:
             raise HTTPException(404, "Account not found.")
-        if username == "admin" or username == operator:
+        if username == PRIMARY_ADMIN or username == operator:
             raise HTTPException(403, "The primary administrator and your own account are protected.")
         role = data.role or user["role"]
         scope = change_scope(db, role, data.scope) if data.enabled or role != user["role"] else user["scope"]
