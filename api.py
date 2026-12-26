@@ -1,0 +1,1153 @@
+import base64
+import csv
+import io
+import json
+import hashlib
+import re
+import os
+from contextlib import contextmanager
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+import secrets
+import sqlite3
+import smtplib
+import ssl
+from email.message import EmailMessage
+from urllib.parse import urlsplit
+from typing import Literal
+from threading import Lock
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from pydantic import BaseModel, Field
+from werkzeug.security import check_password_hash, generate_password_hash
+
+ROOT = Path(__file__).resolve().parent
+DATABASE = Path(os.environ.get("LIVETRACE_DB", ROOT / "live_trace.db"))
+app = FastAPI(title="Live Trace")
+sessions = {}
+PUBLIC_ORIGIN = os.environ.get("LIVETRACE_PUBLIC_ORIGIN", "").rstrip("/")
+if PUBLIC_ORIGIN:
+    parsed = urlsplit(PUBLIC_ORIGIN)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
+        raise RuntimeError("LIVETRACE_PUBLIC_ORIGIN must be a public HTTPS origin.")
+model_lock = Lock()
+pipeline = None
+
+
+@contextmanager
+def database():
+    db = sqlite3.connect(DATABASE)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+with database() as db:
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS accounts (
+            username TEXT PRIMARY KEY, password TEXT NOT NULL, role TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS invitations (
+            token_hash TEXT PRIMARY KEY, email TEXT NOT NULL,
+            expires TEXT NOT NULL, used TEXT
+        );
+        CREATE TABLE IF NOT EXISTS password_resets (
+            token_hash TEXT PRIMARY KEY,
+            email TEXT NOT NULL REFERENCES accounts(username),
+            expires TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS students (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, grade TEXT NOT NULL,
+            guardian TEXT REFERENCES accounts(username), enrolled TEXT NOT NULL, active INTEGER DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS photos (
+            id INTEGER PRIMARY KEY, student TEXT REFERENCES students(id), image BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vectors (
+            student TEXT REFERENCES students(id), data BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS attendance (
+            student TEXT REFERENCES students(id), day TEXT, arrival TEXT, status TEXT,
+            PRIMARY KEY(student,day)
+        );
+        CREATE TABLE IF NOT EXISTS invite_drafts (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
+            scope TEXT NOT NULL, email TEXT, sent_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS lessons (
+            id INTEGER PRIMARY KEY, title TEXT NOT NULL, grade TEXT NOT NULL,
+            teacher TEXT NOT NULL, opened TEXT NOT NULL, closed TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS one_open_lesson_per_grade
+            ON lessons(grade) WHERE closed IS NULL;
+        CREATE TABLE IF NOT EXISTS camera_devices (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, grade TEXT NOT NULL,
+            secret_hash TEXT NOT NULL UNIQUE, last_seen TEXT, revoked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS lesson_roster (
+            lesson INTEGER REFERENCES lessons(id), student TEXT REFERENCES students(id),
+            arrived TEXT, PRIMARY KEY(lesson,student)
+        );
+        CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, cutoff TEXT NOT NULL);
+        INSERT OR IGNORE INTO settings VALUES(1,'08:00');
+    """)
+    migrations = (
+        ("accounts", "subjects", "TEXT NOT NULL DEFAULT ''"),
+        ("invitations", "subjects", "TEXT NOT NULL DEFAULT ''"),
+        ("invite_drafts", "subjects", "TEXT NOT NULL DEFAULT ''"),
+        ("lessons", "subject", "TEXT NOT NULL DEFAULT ''"),
+        ("lessons", "is_demo", "INTEGER NOT NULL DEFAULT 0"),
+        ("accounts", "scope", "TEXT NOT NULL DEFAULT ''"),
+        ("accounts", "enabled", "INTEGER NOT NULL DEFAULT 1"),
+        ("invitations", "role", "TEXT NOT NULL DEFAULT 'parent'"),
+        ("invitations", "scope", "TEXT NOT NULL DEFAULT ''"),
+    )
+    for table, column, definition in migrations:
+        if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    password = os.environ.get("LIVETRACE_ADMIN_PASSWORD")
+    if password:
+        db.execute("INSERT OR IGNORE INTO accounts(username,password,role) VALUES(?, ?, 'admin')",
+                   ("admin", generate_password_hash(password)))
+    if not db.execute("SELECT 1 FROM accounts WHERE role='admin'").fetchone():
+        raise RuntimeError("Set LIVETRACE_ADMIN_PASSWORD before the first launch.")
+
+
+@app.middleware("http")
+async def request_limits(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        if origin and origin not in {"http://localhost:3070", "http://127.0.0.1:3070", PUBLIC_ORIGIN}:
+            return Response(status_code=403)
+        if int(request.headers.get("content-length", "0")) > 24 * 1024 * 1024:
+            return Response(status_code=413)
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def account(request, admin=False):
+    session = sessions.get(request.cookies.get("live_trace_session"))
+    if not session or session[2] < datetime.now().timestamp():
+        raise HTTPException(401, "Please sign in.")
+    with database() as db:
+        user = db.execute("SELECT username,role,scope FROM accounts WHERE username=? AND enabled=1",
+                          (session[0],)).fetchone()
+    if not user:
+        raise HTTPException(401, "Please sign in.")
+    if admin and user["role"] != "admin":
+        raise HTTPException(403, "Administrator access required.")
+    return user["username"], user["role"], user["scope"]
+
+
+def change_scope(db, role, raw_scope):
+    scope = raw_scope.strip()
+    if role == "teacher" and not scope:
+        raise HTTPException(400, "Enter the teacher's exact class or grade.")
+    if role == "student" and not db.execute(
+        "SELECT 1 FROM students WHERE id=? AND active=1", (scope,)
+    ).fetchone():
+        raise HTTPException(400, "Enter an active student ID.")
+    return scope if role in {"teacher", "student"} else ""
+
+
+def normalize_subjects(role, raw, required=True):
+    if role != "teacher":
+        return ""
+    parts = list(dict.fromkeys(part.strip().lower() for part in re.split(r"[,|]", raw) if part.strip()))
+    if len(parts)>10 or any(len(part)>80 for part in parts):
+        raise HTTPException(400,"Enter up to ten valid subject names.")
+    if required and not parts:
+        raise HTTPException(400,"Assign at least one subject to this teacher.")
+    return "|".join(parts)
+
+
+def teacher_subjects(username):
+    with database() as db:
+        row=db.execute("SELECT subjects FROM accounts WHERE username=? AND role='teacher' AND enabled=1",(username,)).fetchone()
+    return [value for value in row["subjects"].split("|") if value] if row else []
+
+
+@app.get("/api/accounts")
+def accounts(request: Request):
+    account(request, True)
+    with database() as db:
+        return [dict(row) for row in db.execute(
+            "SELECT username,role,scope,subjects,enabled FROM accounts ORDER BY role,username"
+        )]
+
+
+class AccessUpdate(BaseModel):
+    enabled: bool
+    role: Literal["admin","manager","teacher","student","parent"] | None = None
+    subjects: str | None = Field(default=None,max_length=400)
+    scope: str = Field(default="", max_length=100)
+
+
+@app.patch("/api/accounts/{username}")
+def update_access(username: str, data: AccessUpdate, request: Request):
+    operator, _, _ = account(request, True)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        user = db.execute("SELECT role,scope,subjects,enabled FROM accounts WHERE username=?", (username,)).fetchone()
+        if not user:
+            raise HTTPException(404, "Account not found.")
+        if username == "admin" or username == operator:
+            raise HTTPException(403, "The primary administrator and your own account are protected.")
+        role = data.role or user["role"]
+        scope = change_scope(db, role, data.scope) if data.enabled or role != user["role"] else user["scope"]
+        raw_subjects = data.subjects if data.subjects is not None else user["subjects"]
+        subjects = normalize_subjects(role,raw_subjects,required=data.enabled)
+        db.execute("UPDATE accounts SET enabled=?,role=?,scope=?,subjects=? WHERE username=?",
+                   (data.enabled,role,scope,subjects,username))
+    if not data.enabled or role != user["role"] or scope != user["scope"] or subjects != user["subjects"]:
+        for token, session in list(sessions.items()):
+            if session[0] == username:
+                sessions.pop(token, None)
+    return {}
+
+
+class Login(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/login")
+def login(data: Login, response: Response):
+    with database() as db:
+        user = db.execute("SELECT * FROM accounts WHERE username=?", (data.username.strip().lower(),)).fetchone()
+    if not user or not user["enabled"] or not check_password_hash(user["password"], data.password):
+        raise HTTPException(401, "Wrong username or password.")
+    token = secrets.token_urlsafe(32)
+    sessions[token] = (user["username"], user["role"], datetime.now().timestamp() + 28800)
+    response.set_cookie("live_trace_session", token, httponly=True, samesite="strict", secure=bool(PUBLIC_ORIGIN), max_age=28800)
+    return {"role": user["role"]}
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    sessions.pop(request.cookies.get("live_trace_session"), None)
+    response.delete_cookie("live_trace_session")
+    return {}
+
+
+class InvitationRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=100)
+    role: Literal["manager", "teacher", "student", "parent"] = "parent"
+    subjects: str = Field(default="",max_length=400)
+    scope: str = Field(default="", max_length=100)
+
+
+class Activation(Login):
+    token: str = Field(min_length=32, max_length=100)
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def send_email(email, subject, body):
+    host = os.environ.get("LIVETRACE_SMTP_HOST")
+    sender = os.environ.get("LIVETRACE_SMTP_FROM")
+    username = os.environ.get("LIVETRACE_SMTP_USER")
+    password = os.environ.get("LIVETRACE_SMTP_PASSWORD")
+    if not all((PUBLIC_ORIGIN, host, sender, username, password)):
+        raise HTTPException(503, "Set the public HTTPS URL and administrator SMTP settings first.")
+    message = EmailMessage()
+    message["To"] = email
+    message["From"] = sender
+    message["Subject"] = subject
+    message.set_content(body)
+    try:
+        with smtplib.SMTP(host, int(os.environ.get("LIVETRACE_SMTP_PORT", "587")), timeout=12) as client:
+            client.starttls(context=ssl.create_default_context())
+            client.login(username, password)
+            client.send_message(message)
+    except (smtplib.SMTPException, OSError, ValueError):
+        raise HTTPException(502, "The email provider could not send the invitation.")
+
+
+def send_invitation(email, token):
+    send_email(email, "Your Live Trace invitation",
+               f"Activate your Live Trace account: {PUBLIC_ORIGIN}/#invite={token}\n"
+               "This invitation expires in 24 hours and is valid once.")
+
+
+@app.post("/api/password-reset")
+def request_password_reset(data: InvitationRequest):
+    email = data.email.strip().lower()
+    now = datetime.now(timezone.utc)
+    token = secrets.token_urlsafe(32)
+    digest = token_hash(token)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM accounts WHERE username=? AND enabled=1 AND role!='admin'",
+                          (email,)).fetchone():
+            return {}
+        if db.execute("SELECT 1 FROM password_resets WHERE email=? AND expires>?",
+                      (email, (now + timedelta(minutes=28)).isoformat())).fetchone():
+            return {}
+        db.execute("DELETE FROM password_resets WHERE email=? OR expires<=?", (email, now.isoformat()))
+        db.execute("INSERT INTO password_resets VALUES(?,?,?)",
+                   (digest, email, (now + timedelta(minutes=30)).isoformat()))
+    try:
+        send_email(email, "Reset your Live Trace password",
+                   f"Choose a new password: {PUBLIC_ORIGIN}/#reset={token}\n"
+                   "This one-time link expires in 30 minutes.")
+    except HTTPException:
+        with database() as db:
+            db.execute("DELETE FROM password_resets WHERE token_hash=?", (digest,))
+    return {}
+
+
+@app.post("/api/password-reset/complete")
+def complete_password_reset(data: Activation):
+    if len(data.password) < 10:
+        raise HTTPException(400, "Use at least 10 password characters.")
+    email = data.username.strip().lower()
+    with database() as db:
+        used = db.execute("DELETE FROM password_resets WHERE token_hash=? AND email=? AND expires>?",
+                          (token_hash(data.token), email, datetime.now(timezone.utc).isoformat()))
+        if not used.rowcount:
+            raise HTTPException(400, "Reset link invalid, expired, or already used.")
+        updated = db.execute("UPDATE accounts SET password=? WHERE username=? AND enabled=1 AND role!='admin'",
+                             (generate_password_hash(data.password), email))
+        if not updated.rowcount:
+            raise HTTPException(400, "Reset link unavailable.")
+        db.execute("DELETE FROM password_resets WHERE email=?", (email,))
+    for token, session in list(sessions.items()):
+        if session[0] == email:
+            sessions.pop(token, None)
+    return {}
+
+
+@app.post("/api/invitations")
+def invite(data: InvitationRequest, request: Request):
+    account(request, True)
+    email = data.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(400, "Enter a valid email address.")
+    token = secrets.token_urlsafe(32)
+    expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM accounts WHERE username=?", (email,)).fetchone():
+            raise HTTPException(409, "This email already has an account.")
+        db.execute("DELETE FROM invitations WHERE email=? AND used IS NULL", (email,))
+        scope = change_scope(db, data.role, data.scope)
+        subjects=normalize_subjects(data.role,data.subjects)
+        db.execute("INSERT INTO invitations(token_hash,email,expires,role,scope,subjects) VALUES(?,?,?,?,?,?)",
+                   (token_hash(token),email,expires,data.role,scope,subjects))
+    try:
+        send_invitation(email, token)
+    except HTTPException:
+        with database() as db:
+            db.execute("DELETE FROM invitations WHERE token_hash=? AND used IS NULL", (token_hash(token),))
+        raise
+    return {"expires":expires, "email":email}
+
+
+@app.post("/api/accounts/{username}/send-sign-in")
+def send_existing_sign_in(username: str, request: Request):
+    account(request,True)
+    with database() as db:
+        user=db.execute("SELECT username FROM accounts WHERE username=? AND enabled=1",(username,)).fetchone()
+    if not user or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",username) or username.endswith(".test"):
+        raise HTTPException(400,"An active account with a real email is required.")
+    send_email(username,"Your Live Trace sign-in link",
+               f"Open Live Trace: {PUBLIC_ORIGIN}/\nSign in with your existing email and password.")
+    return {"email":username}
+
+
+@app.get("/api/invite-drafts")
+def invitation_drafts(request: Request):
+    account(request,True)
+    with database() as db:
+        rows=db.execute("""
+            SELECT d.*, CASE WHEN a.username IS NOT NULL AND a.role=d.role AND a.scope=d.scope
+                THEN 'Activated'
+                WHEN d.sent_at IS NOT NULL THEN 'Sent' ELSE 'Draft' END AS status
+            FROM invite_drafts d LEFT JOIN accounts a ON a.username=d.email
+            ORDER BY d.role,d.name
+        """).fetchall()
+    return [dict(row) for row in rows]
+
+
+class DraftEmail(BaseModel):
+    email: str = Field(min_length=3,max_length=100)
+
+
+@app.put("/api/invite-drafts/{draft_id}")
+def save_invite_draft(draft_id: str, data: DraftEmail, request: Request):
+    account(request,True)
+    email=data.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email):
+        raise HTTPException(400,"Enter a valid email address.")
+    with database() as db:
+        draft=db.execute("SELECT email,sent_at FROM invite_drafts WHERE id=?",(draft_id,)).fetchone()
+        if not draft:
+            raise HTTPException(404,"Draft not found.")
+        if draft["sent_at"] and draft["email"] != email:
+            raise HTTPException(409,"A sent invitation cannot be reassigned here.")
+        db.execute("UPDATE invite_drafts SET email=? WHERE id=?",(email,draft_id))
+    return {}
+
+
+@app.post("/api/invite-drafts/{draft_id}/send")
+def send_invite_draft(draft_id: str, request: Request):
+    account(request,True)
+    with database() as db:
+        draft=db.execute("SELECT * FROM invite_drafts WHERE id=?",(draft_id,)).fetchone()
+    if not draft or not draft["email"]:
+        raise HTTPException(400,"Save the recipient email before sending.")
+    result=invite(InvitationRequest(email=draft["email"],role=draft["role"],scope=draft["scope"],subjects=draft["subjects"]),request)
+    with database() as db:
+        db.execute("UPDATE invite_drafts SET sent_at=? WHERE id=? AND email=?",
+                   (datetime.now().isoformat(),draft_id,draft["email"]))
+    return result
+
+
+class InvitationLookup(BaseModel):
+    token: str = Field(min_length=32,max_length=100)
+
+
+@app.post("/api/activation-info")
+def activation_info(data: InvitationLookup):
+    now=datetime.now(timezone.utc).isoformat()
+    with database() as db:
+        invitation=db.execute("""
+            SELECT email,role FROM invitations
+            WHERE token_hash=? AND expires>? AND used IS NULL
+        """,(token_hash(data.token),now)).fetchone()
+    if not invitation:
+        raise HTTPException(400,"Invitation invalid, expired, or already used.")
+    return dict(invitation)
+
+
+@app.post("/api/activate")
+def activate(data: Activation):
+    if len(data.password) < 10:
+        raise HTTPException(400, "Use at least 10 password characters.")
+    email = data.username.strip().lower()
+    now = datetime.now(timezone.utc).isoformat()
+    digest = token_hash(data.token)
+    password = generate_password_hash(data.password)
+    with database() as db:
+        result = db.execute("""
+            UPDATE invitations SET used=?
+            WHERE token_hash=? AND email=? AND expires>? AND used IS NULL
+        """, (now, digest, email, now))
+        if not result.rowcount:
+            raise HTTPException(400, "Invitation invalid, expired, or already used.")
+        try:
+            invitation = db.execute("SELECT role,scope,subjects FROM invitations WHERE token_hash=?", (digest,)).fetchone()
+            scope = change_scope(db, invitation["role"], invitation["scope"])
+            subjects=normalize_subjects(invitation["role"],invitation["subjects"])
+            db.execute("INSERT INTO accounts(username,password,role,scope,subjects) VALUES(?,?,?,?,?)",
+                       (email,password,invitation["role"],scope,subjects))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "This email already has an account.")
+    return {}
+
+
+def load_model():
+    global pipeline
+    if pipeline is None:
+        from recognition.pipeline import RecognitionPipeline
+
+        candidate = RecognitionPipeline(models_dir=str(ROOT / "recognition/models"))
+        candidate.engine.load_model()
+        candidate.liveness.load_models()
+        candidate._initialized = True
+        pipeline = candidate
+    return pipeline
+
+
+def read_image(raw):
+    if not raw or len(raw) > 8 * 1024 * 1024:
+        raise HTTPException(400, "Each image must be under 8 MB.")
+    frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(400, "Invalid image.")
+    return frame
+
+
+def process_photos(photos):
+    images, vectors = [], []
+    with model_lock:
+        model = load_model()
+        for photo in photos:
+            frame = read_image(photo.file.read(8 * 1024 * 1024 + 1))
+            faces = model.engine.detect_faces(frame)
+            if len(faces) != 1:
+                raise HTTPException(400, "Every image must contain exactly one detectable face.")
+            thumbnail_ratio = min(1, 640 / max(frame.shape[:2]))
+            if thumbnail_ratio < 1:
+                frame = cv2.resize(frame, None, fx=thumbnail_ratio, fy=thumbnail_ratio)
+            success, jpeg = cv2.imencode(".jpg", frame)
+            if not success:
+                raise HTTPException(400, "Image could not be saved.")
+            images.append(jpeg.tobytes())
+            vectors.append(model.engine.extract_embedding(faces[0]).astype("float32").tobytes())
+    return images, vectors
+
+
+def save_photos(db, student_id, images, vectors):
+    db.executemany("INSERT INTO vectors VALUES(?,?)", [(student_id, vector) for vector in vectors])
+    db.executemany("INSERT INTO photos(student,image) VALUES(?,?)", [(student_id, image) for image in images])
+
+
+@app.get("/api/students/{student_id}/photos")
+def list_photos(student_id: str, request: Request):
+    account(request, True)
+    with database() as db:
+        return [row[0] for row in db.execute("SELECT id FROM photos WHERE student=? ORDER BY id", (student_id,))]
+
+
+@app.get("/api/photos/{photo_id}")
+def view_photo(photo_id: int, request: Request):
+    account(request, True)
+    with database() as db:
+        photo = db.execute("SELECT image FROM photos WHERE id=?", (photo_id,)).fetchone()
+    if not photo:
+        raise HTTPException(404, "Photo not found.")
+    return Response(photo[0], media_type="image/jpeg", headers={"Cache-Control":"private, no-store"})
+
+
+@app.post("/api/students/{student_id}/refresh-face")
+def refresh_face_templates(student_id: str, request: Request):
+    account(request, True)
+    with database() as db:
+        if not db.execute("SELECT 1 FROM students WHERE id=? AND active=1",(student_id,)).fetchone():
+            raise HTTPException(404,"Active student not found.")
+        photos = db.execute("SELECT id,image FROM photos WHERE student=? ORDER BY id",(student_id,)).fetchall()
+        count = db.execute("SELECT count(*) FROM vectors WHERE student=?",(student_id,)).fetchone()[0]
+    ids = [row["id"] for row in photos]
+    if not ids or count != len(ids):
+        raise HTTPException(409,"Refresh requires a saved photo for every existing template.")
+    vectors = []
+    with model_lock:
+        model = load_model()
+        for photo in photos:
+            faces = model.engine.detect_faces(read_image(photo["image"]))
+            if len(faces)!=1:
+                raise HTTPException(422,"A saved photo could not be reprocessed. Existing templates are unchanged.")
+            vectors.append(model.engine.extract_embedding(faces[0]).astype("float32").tobytes())
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = [row["id"] for row in db.execute(
+            "SELECT id FROM photos WHERE student=? ORDER BY id",(student_id,)
+        )]
+        if current != ids:
+            raise HTTPException(409,"Photos changed during refresh. Try again.")
+        db.execute("DELETE FROM vectors WHERE student=?",(student_id,))
+        db.executemany("INSERT INTO vectors VALUES(?,?)",[(student_id,vector) for vector in vectors])
+    return {"count":len(vectors)}
+
+
+@app.post("/api/students/{student_id}/photos")
+def append_photos(student_id: str, request: Request, photos: list[UploadFile] = File()):
+    account(request, True)
+    if not 1 <= len(photos) <= 10:
+        raise HTTPException(400, "Upload 1 to 10 images at a time.")
+    images, vectors = process_photos(photos)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM students WHERE id=? AND active=1", (student_id,)).fetchone():
+            raise HTTPException(404, "Active student not found.")
+        existing = db.execute("SELECT count(*) FROM vectors WHERE student=?", (student_id,)).fetchone()[0]
+        if existing + len(vectors) > 30:
+            raise HTTPException(400, "A student can have up to 30 face templates.")
+        save_photos(db, student_id, images, vectors)
+    return {}
+
+
+@app.post("/api/students")
+def register(request: Request, id: str = Form(), name: str = Form(), grade: str = Form(""),
+             guardian: str = Form(""), photos: list[UploadFile] = File(default=[])):
+    account(request, True)
+    id, name, guardian = id.strip(), name.strip(), guardian.strip().lower()
+    if not id or not name or len(id) > 40 or len(name) > 120 or len(grade) > 40 or not 1 <= len(photos) <= 10:
+        raise HTTPException(400, "Provide a name, student ID, and 1 to 10 images.")
+    images, vectors = process_photos(photos)
+    try:
+        with database() as db:
+            if guardian and not db.execute("SELECT 1 FROM accounts WHERE username=? AND role='parent'", (guardian,)).fetchone():
+                raise HTTPException(400, "Create the parent account first.")
+            db.execute("INSERT INTO students VALUES(?,?,?,?,?,1)", (id, name, grade, guardian or None, date.today().isoformat()))
+            save_photos(db, id, images, vectors)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Student ID already exists.")
+    return {}
+
+
+class StudentUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    grade: str = Field(max_length=40)
+    guardian: str = Field(max_length=100)
+
+
+@app.patch("/api/students/{student_id}")
+def edit_student(student_id: str, data: StudentUpdate, request: Request):
+    account(request, True)
+    guardian = data.guardian.strip().lower()
+    if not data.name.strip():
+        raise HTTPException(400, "Enter a student name.")
+    with database() as db:
+        if guardian and not db.execute("SELECT 1 FROM accounts WHERE username=? AND role='parent'", (guardian,)).fetchone():
+            raise HTTPException(400, "Parent account not found.")
+        if not db.execute("UPDATE students SET name=?,grade=?,guardian=? WHERE id=? AND active=1",
+                          (data.name.strip(), data.grade, guardian or None, student_id)).rowcount:
+            raise HTTPException(404, "Student not found.")
+    return {}
+
+
+@app.delete("/api/students/{student_id}")
+def archive(student_id: str, request: Request):
+    account(request, True)
+    with database() as db:
+        db.execute("UPDATE students SET active=0 WHERE id=?", (student_id,))
+        db.execute("DELETE FROM vectors WHERE student=?", (student_id,))
+        db.execute("DELETE FROM photos WHERE student=?", (student_id,))
+    return {}
+
+
+@app.get("/api/dashboard")
+def dashboard(request: Request, day: date | None = None):
+    username, role, scope = account(request)
+    day = day or date.today()
+    day_text = day.isoformat()
+    current = datetime.now()
+    with database() as db:
+        cutoff = db.execute("SELECT cutoff FROM settings WHERE id=1").fetchone()[0]
+        students = [] if role=='teacher' else db.execute("""
+            SELECT s.id,s.name,s.grade,s.guardian,s.active,a.arrival,a.status
+            FROM students s LEFT JOIN attendance a ON s.id=a.student AND a.day=?
+            WHERE s.enrolled<=? AND (s.active=1 OR a.day IS NOT NULL)
+              AND s.grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27')
+              AND (? IN ('admin','manager') OR (?='parent' AND s.guardian=?)
+                   OR (?='teacher' AND s.grade=?) OR (?='student' AND s.id=?)) ORDER BY s.name
+        """, (day_text, day_text, role, role, username, role, scope, role, scope)).fetchall()
+        history = [] if role=='teacher' else db.execute("""
+            SELECT a.day,a.status,count(*) AS count FROM attendance a
+            JOIN students s ON s.id=a.student
+            WHERE a.day BETWEEN date(?,'-29 days') AND ?
+              AND s.grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27')
+              AND (? IN ('admin','manager') OR (?='parent' AND s.guardian=?)
+                   OR (?='teacher' AND s.grade=?) OR (?='student' AND s.id=?))
+            GROUP BY a.day,a.status ORDER BY a.day
+        """, (day_text, day_text, role, role, username, role, scope, role, scope)).fetchall()
+    missing = "Absent" if day < current.date() or (day == current.date() and current.time() >= time(15)) else "Pending"
+    rows = [{**dict(s), "guardian": s["guardian"] if role == "admin" else None,
+             "status": s["status"] or missing} for s in students]
+    with database() as db:
+        activity = [] if role=='teacher' else db.execute("""
+            SELECT a.day,a.arrival,a.status,s.name FROM attendance a
+            JOIN students s ON s.id=a.student
+            WHERE a.day=? 
+              AND s.grade NOT IN ('DEMO - Attendance Test','DEMO-65638E27')
+              AND (? IN ('admin','manager') OR (?='parent' AND s.guardian=?)
+                   OR (?='teacher' AND s.grade=?) OR (?='student' AND s.id=?))
+            ORDER BY a.arrival,s.name
+        """, (day_text, role, role, username, role, scope, role, scope)).fetchall()
+        visibility,params = lesson_visibility(role,scope,username)
+        demo_day = db.execute(f"""
+            SELECT max(substr(l.opened,1,10)) FROM lessons l
+            JOIN lesson_roster r ON r.lesson=l.id JOIN students s ON s.id=r.student
+            WHERE l.is_demo=1 AND {visibility}
+        """,params).fetchone()[0]
+    return {"role": role, "username": username, "demo_day":demo_day, "day": day_text, "today": current.date().isoformat(), "cutoff": cutoff, "rows": rows, "history": [dict(h) for h in history], "activity": [dict(entry) for entry in activity]}
+
+
+class Cutoff(BaseModel):
+    cutoff: time
+
+
+@app.put("/api/settings")
+def settings(data: Cutoff, request: Request):
+    account(request, True)
+    if data.cutoff.tzinfo or data.cutoff >= time(15):
+        raise HTTPException(400, "Choose a local time before 15:00.")
+    with database() as db:
+        db.execute("UPDATE settings SET cutoff=? WHERE id=1", (data.cutoff.strftime("%H:%M"),))
+    return {}
+
+
+class Frame(BaseModel):
+    image: str = Field(max_length=12_000_000)
+
+
+@app.post("/api/check-in")
+def check_in(data: Frame, request: Request):
+    account(request, True)
+    with database() as db:
+        entries = db.execute("SELECT student,data FROM vectors JOIN students ON id=student WHERE active=1").fetchall()
+    return record(match_camera_face(data, entries))
+
+
+def match_camera_face(data, entries):
+    try:
+        raw = base64.b64decode(data.image.split(",", 1)[-1], validate=True)
+    except ValueError:
+        raise HTTPException(400, "Invalid image encoding.")
+    frame = read_image(raw)
+    if not entries:
+        raise HTTPException(400, "Register a student first.")
+    with model_lock:
+        model = load_model()
+        model.matcher.fit_arrays(
+            np.stack([np.frombuffer(row["data"], dtype=np.float32) for row in entries]),
+            [row["student"] for row in entries],
+        )
+        results = model.process_frame(frame)
+    if len(results) != 1 or not results[0].match.matched or not results[0].liveness.is_live:
+        raise HTTPException(422, "One live, enrolled face is required.")
+    return results[0].match.name
+
+
+def record(student_id, grade=None):
+    current = datetime.now()
+    with database() as db:
+        student = db.execute("SELECT name FROM students WHERE id=? AND active=1 AND (? IS NULL OR grade=?)",
+                             (student_id, grade, grade)).fetchone()
+        if not student:
+            raise HTTPException(404, "Active student not found.")
+        cutoff = time.fromisoformat(db.execute("SELECT cutoff FROM settings WHERE id=1").fetchone()[0])
+        status = "Late" if current.time() > cutoff else "Present"
+        inserted = db.execute("INSERT OR IGNORE INTO attendance VALUES(?,?,?,?)",
+                              (student_id, current.date().isoformat(), current.strftime("%H:%M:%S"), status)).rowcount
+    return {"message": f"{student['name']} · {status}" if inserted else f"{student['name']} already recorded today."}
+
+
+@app.post("/api/manual/{student_id}")
+def manual(student_id: str, request: Request):
+    _, role, scope = account(request)
+    if role != "admin":
+        raise HTTPException(403, "Teachers record attendance inside their assigned lessons.")
+    return record(student_id, grade=scope if role == "teacher" else None)
+
+
+class LessonInput(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    subject: str = Field(default="", max_length=80)
+    grade: str = Field(default="", max_length=40)
+
+
+def lesson_visibility(role, scope, user):
+    return """
+        (? IN ('admin','manager') OR (?='teacher' AND l.grade=? AND instr(
+             '|'||coalesce((SELECT subjects FROM accounts WHERE username=? AND enabled=1),'')||'|',
+             '|'||coalesce(nullif(l.subject,''),lower(trim(l.title)))||'|'
+         )>0)
+         OR (?='student' AND s.id=?) OR (?='parent' AND s.guardian=?))
+    """, (role, role, scope, user, role, scope, role, user)
+
+
+DEMO_LATE_SQL = "(l.is_demo=1 AND unixepoch(r.arrived)-unixepoch(l.opened)>600)"
+
+
+def lesson_status(row):
+    if row["arrived"]:
+        return "Late" if row["late"] else "Present"
+    return "Absent" if row["closed"] else "Pending"
+
+
+@app.get("/api/subject-report")
+def subject_report(request: Request, demo: bool = False):
+    user, role, scope = account(request)
+    if role not in {"teacher", "student", "parent"}:
+        return []
+    timetable = permitted_timetable(request)
+    assigned = teacher_subjects(user) if role == "teacher" else []
+    visibility, params = lesson_visibility(role, scope, user)
+    with database() as db:
+        students = db.execute("""
+            SELECT id,name,grade FROM students WHERE active=1 AND
+            ((?='teacher' AND grade=?) OR (?='student' AND id=?) OR (?='parent' AND guardian=?))
+            ORDER BY name
+        """, (role,scope,role,scope,role,user)).fetchall()
+        reports = {}
+        for student in students:
+            subjects = {}
+            for day in timetable.get(student["grade"], []):
+                for entry in day:
+                    title = entry.split("|")[1].strip()
+                    subjects[title.lower()] = {"title":title,"present":0,"absences":[]}
+            for key in assigned:
+                subjects.setdefault(key.lower(), {"title":key.title(),"present":0,"absences":[]})
+            reports[student["id"]] = {**dict(student), "subjects":subjects}
+        rows = db.execute(f"""
+            SELECT s.id,coalesce(nullif(l.subject,''),lower(trim(l.title))) AS subject,
+                   l.opened,r.arrived FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
+            JOIN students s ON s.id=r.student
+            WHERE l.is_demo=? AND l.closed IS NOT NULL AND s.active=1 AND {visibility}
+            ORDER BY l.opened DESC
+        """,(int(demo),*params))
+        for row in rows:
+            if row["id"] not in reports:
+                continue
+            key = row["subject"].strip().lower()
+            item = reports[row["id"]]["subjects"].setdefault(key, {
+                "title":key.title(),"present":0,"absences":[]})
+            if row["arrived"]:
+                item["present"] += 1
+            else:
+                item["absences"].append(row["opened"][:16])
+    return [{**r,"subjects":sorted(r["subjects"].values(),key=lambda x:x["title"])}
+            for r in reports.values()]
+
+
+@app.get("/api/attendance-calendar")
+def attendance_calendar(request: Request, month: date, demo: bool = False):
+    user,role,scope=account(request)
+    first=month.replace(day=1)
+    next_month=date(first.year+(first.month==12),1 if first.month==12 else first.month+1,1)
+    visibility,params=lesson_visibility(role,scope,user)
+    with database() as db:
+        rows=db.execute(f"""
+            SELECT substr(l.opened,1,10) AS day,count(DISTINCT l.id) AS lessons,
+                   count(r.arrived) AS present,
+                   count(*) FILTER (WHERE {DEMO_LATE_SQL}) AS late,
+                   sum(CASE WHEN r.arrived IS NULL AND l.closed IS NOT NULL THEN 1 ELSE 0 END) AS absent,
+                   sum(CASE WHEN r.arrived IS NULL AND l.closed IS NULL THEN 1 ELSE 0 END) AS pending
+            FROM lessons l JOIN lesson_roster r ON r.lesson=l.id JOIN students s ON s.id=r.student
+            WHERE l.opened>=? AND l.opened<? AND l.is_demo=? AND {visibility}
+            GROUP BY substr(l.opened,1,10) ORDER BY day
+        """,(first.isoformat(),next_month.isoformat(),int(demo),*params)).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/lessons")
+def lessons(request: Request, day: date | None = None, demo: bool = False):
+    user, role, scope = account(request)
+    day = day or date.today()
+    visibility, parameters = lesson_visibility(role, scope, user)
+    with database() as db:
+        rows = db.execute(f"""
+            SELECT l.id,l.title,l.grade,l.teacher,l.opened,l.closed,
+                   s.id AS student,s.name,r.arrived,l.is_demo,{DEMO_LATE_SQL} AS late
+            FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
+            JOIN students s ON s.id=r.student
+            WHERE l.is_demo=? AND substr(l.opened,1,10)=? AND {visibility}
+            ORDER BY l.opened DESC,l.id DESC,s.name
+        """, (int(demo),day.isoformat(), *parameters)).fetchall()
+    grouped = {}
+    for row in rows:
+        item = grouped.setdefault(row["id"], {
+            "id":row["id"], "title":row["title"], "grade":row["grade"],
+            "opened":row["opened"], "closed":row["closed"], "is_demo":bool(row["is_demo"]),
+            "editable":role=="admin" or (role=="teacher" and row["teacher"]==user),
+            "students":[]
+        })
+        status = lesson_status(row)
+        item["students"].append({"id":row["student"],"name":row["name"],"arrived":row["arrived"],"status":status})
+    return {"role":role,"scope":scope if role=="teacher" else "", "subjects":teacher_subjects(user) if role=="teacher" else [], "lessons":list(grouped.values())}
+
+
+@app.post("/api/lessons")
+def open_lesson(data: LessonInput, request: Request):
+    user, role, scope = account(request)
+    if role not in {"admin","teacher"}:
+        raise HTTPException(403, "Lesson management access required.")
+    grade = scope if role=="teacher" else data.grade.strip()
+    subject = (data.subject or data.title).strip().lower()
+    if role=="teacher" and subject not in teacher_subjects(user):
+        raise HTTPException(403,"This subject is outside your assignment.")
+    if not grade or not data.title.strip():
+        raise HTTPException(400, "Enter a lesson title and grade.")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        students = db.execute("SELECT id FROM students WHERE grade=? AND active=1", (grade,)).fetchall()
+        if not students:
+            raise HTTPException(400, "There are no active students in this grade.")
+        if db.execute("SELECT 1 FROM lessons WHERE grade=? AND closed IS NULL",(grade,)).fetchone():
+            raise HTTPException(409, "Close the current lesson for this grade first.")
+        lesson_id = db.execute("INSERT INTO lessons(title,grade,teacher,opened,subject) VALUES(?,?,?,?,?)",
+                               (data.title.strip(),grade,user,datetime.now().isoformat(),subject)).lastrowid
+        db.executemany("INSERT INTO lesson_roster(lesson,student) VALUES(?,?)",
+                       [(lesson_id,row["id"]) for row in students])
+    return {"id":lesson_id}
+
+
+@app.get("/api/lesson-totals")
+def lesson_totals(request: Request, demo: bool = False):
+    user, role, scope = account(request)
+    visibility, parameters = lesson_visibility(role,scope,user)
+    with database() as db:
+        rows=db.execute(f"""
+            SELECT s.id,s.name,s.grade,count(*) AS lessons,
+                   sum(CASE WHEN r.arrived IS NOT NULL THEN 1 ELSE 0 END) AS present,
+                   count(*) FILTER (WHERE {DEMO_LATE_SQL}) AS late
+            FROM lesson_roster r JOIN lessons l ON l.id=r.lesson JOIN students s ON s.id=r.student
+            WHERE l.closed IS NOT NULL AND l.is_demo=? AND {visibility}
+            GROUP BY s.id,s.name,s.grade ORDER BY s.name
+        """,(int(demo),*parameters)).fetchall()
+    return [{**dict(row), "absent":row["lessons"]-row["present"]} for row in rows]
+
+
+def editable_lesson(db, lesson_id, request):
+    user, role, scope = account(request)
+    lesson = db.execute("SELECT * FROM lessons WHERE id=?",(lesson_id,)).fetchone()
+    if not lesson or not (role=="admin" or (role=="teacher" and lesson["teacher"]==user and lesson["grade"]==scope and (lesson["subject"] or lesson["title"].strip().lower()) in teacher_subjects(user))):
+        raise HTTPException(404, "Lesson not found.")
+    if lesson["closed"]:
+        raise HTTPException(409, "This lesson is closed.")
+    return lesson
+
+
+@app.post("/api/lessons/{lesson_id}/close")
+def close_lesson(lesson_id: int, request: Request):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        editable_lesson(db,lesson_id,request)
+        db.execute("UPDATE lessons SET closed=? WHERE id=?", (datetime.now().isoformat(),lesson_id))
+    return {}
+
+
+def mark_lesson_arrival(db, lesson_id, student_id):
+    row = db.execute("""
+        SELECT s.name,r.arrived FROM lesson_roster r JOIN students s ON s.id=r.student
+        WHERE r.lesson=? AND r.student=?
+    """, (lesson_id,student_id)).fetchone()
+    if not row:
+        raise HTTPException(404, "Student is not on this lesson roster.")
+    if row["arrived"]:
+        return {"message":f"{row['name']} was already marked present."}
+    db.execute("UPDATE lesson_roster SET arrived=? WHERE lesson=? AND student=?",
+               (datetime.now().isoformat(),lesson_id,student_id))
+    return {"message":f"{row['name']} marked present."}
+
+
+@app.post("/api/lessons/{lesson_id}/students/{student_id}")
+def lesson_check_in(lesson_id: int, student_id: str, request: Request):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        editable_lesson(db,lesson_id,request)
+        return mark_lesson_arrival(db,lesson_id,student_id)
+
+
+@app.delete("/api/lessons/{lesson_id}/students/{student_id}")
+def clear_lesson_arrival(lesson_id: int, student_id: str, request: Request):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        editable_lesson(db, lesson_id, request)
+        if not db.execute("UPDATE lesson_roster SET arrived=NULL WHERE lesson=? AND student=?",
+                          (lesson_id,student_id)).rowcount:
+            raise HTTPException(404,"Student is not on this lesson roster.")
+    return {}
+
+
+@app.get("/api/lessons/{lesson_id}/export")
+def export_lesson(lesson_id: int, request: Request, demo: bool = False):
+    from openpyxl import Workbook
+
+    user, role, scope = account(request)
+    if role not in {"admin","manager","teacher"}:
+        raise HTTPException(403,"Report access required.")
+    visibility, params = lesson_visibility(role, scope, user)
+    with database() as db:
+        rows = db.execute(f"""
+            SELECT l.title,l.grade,l.opened,l.closed,s.id,s.name,r.arrived,l.is_demo,{DEMO_LATE_SQL} AS late
+            FROM lessons l JOIN lesson_roster r ON r.lesson=l.id
+            JOIN students s ON s.id=r.student
+            WHERE l.is_demo=? AND l.id=? AND {visibility}
+            ORDER BY s.name
+        """,(int(demo),lesson_id,*params)).fetchall()
+    if not rows:
+        raise HTTPException(404,"Lesson not found.")
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Class attendance"
+    sheet.append(["Lesson","Class","Opened","Closed","Student ID","Student","Arrival","Status","Record type"])
+    for row in rows:
+        status = lesson_status(row)
+        sheet.append([row[key] for key in ("title","grade","opened","closed","id","name","arrived")]+[status,"TEST DATA" if row["is_demo"] else "Live"])
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value,str):
+                cell.data_type = "s"
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    output = io.BytesIO()
+    book.save(output)
+    return Response(output.getvalue(),media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition":f"attachment; filename=lesson-{lesson_id}.xlsx"})
+
+
+@app.post("/api/lessons/{lesson_id}/camera")
+def lesson_camera(lesson_id: int, data: Frame, request: Request):
+    with database() as db:
+        editable_lesson(db,lesson_id,request)
+        entries = db.execute("""
+            SELECT v.student,v.data FROM vectors v
+            JOIN students s ON s.id=v.student
+            JOIN lesson_roster r ON r.student=v.student
+            WHERE r.lesson=? AND s.active=1
+        """,(lesson_id,)).fetchall()
+    student_id = match_camera_face(data,entries)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        editable_lesson(db,lesson_id,request)
+        return mark_lesson_arrival(db,lesson_id,student_id)
+
+
+class CameraDevice(BaseModel):
+    name: str = Field(min_length=1,max_length=80)
+    grade: str = Field(min_length=1,max_length=40)
+
+
+@app.get("/api/camera-devices")
+def list_devices(request: Request):
+    account(request, True)
+    with database() as db:
+        return [dict(row) for row in db.execute(
+            "SELECT id,name,grade,last_seen FROM camera_devices WHERE revoked=0 ORDER BY id"
+        )]
+
+
+@app.post("/api/camera-devices")
+def create_device(data: CameraDevice, request: Request):
+    account(request, True)
+    name, grade = data.name.strip(), data.grade.strip()
+    if not name or not grade:
+        raise HTTPException(400,"Enter a device name and exact class.")
+    secret = secrets.token_urlsafe(32)
+    with database() as db:
+        if not db.execute("SELECT 1 FROM students WHERE grade=? AND active=1",(grade,)).fetchone():
+            raise HTTPException(400,"The class must have active students.")
+        db.execute("INSERT INTO camera_devices(name,grade,secret_hash) VALUES(?,?,?)",
+                   (name,grade,token_hash(secret)))
+    return {"token":secret}
+
+
+@app.delete("/api/camera-devices/{device_id}")
+def revoke_device(device_id: int, request: Request):
+    account(request, True)
+    with database() as db:
+        db.execute("UPDATE camera_devices SET revoked=1 WHERE id=?",(device_id,))
+    return {}
+
+
+def authenticate_device(request, db):
+    scheme, _, token = request.headers.get("Authorization","").partition(" ")
+    if scheme.lower()!="bearer" or not 32 <= len(token) <= 100:
+        raise HTTPException(401,"Device authentication required.")
+    device = db.execute("SELECT id,grade FROM camera_devices WHERE secret_hash=? AND revoked=0",
+                        (token_hash(token),)).fetchone()
+    if not device:
+        raise HTTPException(401,"Device authentication required.")
+    return device
+
+
+@app.get("/api/device/lesson")
+def current_device_lesson(request: Request):
+    with database() as db:
+        device = authenticate_device(request,db)
+        lesson = db.execute("SELECT id,title FROM lessons WHERE grade=? AND closed IS NULL",
+                            (device["grade"],)).fetchone()
+        db.execute("UPDATE camera_devices SET last_seen=? WHERE id=?",
+                   (datetime.now().isoformat(),device["id"]))
+    return {"lesson":dict(lesson) if lesson else None}
+
+
+def device_lesson(db, device, lesson_id):
+    lesson = db.execute("SELECT 1 FROM lessons WHERE id=? AND grade=? AND closed IS NULL",
+                        (lesson_id,device["grade"])).fetchone()
+    if not lesson:
+        raise HTTPException(409,"No matching open lesson for this camera.")
+
+
+@app.post("/api/device/lessons/{lesson_id}/check-in")
+def device_check_in(lesson_id: int, data: Frame, request: Request):
+    with database() as db:
+        device = authenticate_device(request,db)
+        device_lesson(db,device,lesson_id)
+        entries = db.execute("""
+            SELECT v.student,v.data FROM vectors v
+            JOIN students s ON s.id=v.student
+            JOIN lesson_roster r ON r.student=v.student
+            WHERE r.lesson=? AND s.active=1
+        """,(lesson_id,)).fetchall()
+    student_id = match_camera_face(data,entries)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        device = authenticate_device(request,db)
+        device_lesson(db,device,lesson_id)
+        return mark_lesson_arrival(db,lesson_id,student_id)
+
+
+def permitted_timetable(request: Request):
+    username, role, scope = account(request)
+    with (ROOT / "g12-week13.json").open(encoding="utf-8-sig") as file:
+        sections = json.load(file)
+    if role == "teacher":
+        subjects = set(teacher_subjects(username))
+        if scope not in sections:
+            return {}
+        return {scope:[[line for line in day if line.split("|")[1].strip().lower() in subjects]
+                       for day in sections[scope]]}
+    elif role in {"parent","student"}:
+        column = "guardian" if role == "parent" else "id"
+        with database() as db:
+            allowed = {row["grade"] for row in db.execute(
+                f"SELECT grade FROM students WHERE {column}=? AND active=1",
+                (username if role == "parent" else scope,)
+            )}
+    else:
+        allowed = set(sections)
+    return {grade: days for grade, days in sections.items() if grade in allowed}
+
+
+@app.get("/api/timetable")
+def timetable(request: Request):
+    return permitted_timetable(request)
+
+
+@app.get("/api/planned-lessons")
+def planned_lessons(request: Request, day: date):
+    index = (day - date(2026, 12, 13)).days
+    if not 0 <= index < 5:
+        return []
+    sections = permitted_timetable(request)
+    starts = ["07:45","08:25","09:05","09:45","10:45","11:25","12:05","12:45","13:40","14:20","14:55"]
+    ends = ["08:25","09:05","09:45","10:25","11:25","12:05","12:45","13:25","14:20","14:55","15:30"]
+    lessons = []
+    for grade, days in sections.items():
+        for line in days[index]:
+            periods, title, teacher = line.split("|")
+            slots = [int(value) for value in periods.split("-")]
+            lessons.append({
+                "grade":grade, "periods":periods, "title":title, "teacher":teacher,
+                "start":starts[slots[0]-1], "end":ends[slots[-1]-1],
+            })
+    return sorted(lessons, key=lambda item: (item["start"],item["grade"]))
+
+
+@app.get("/api/export")
+def report(request: Request, day: date | None = None):
+    _, role, _ = account(request)
+    if role not in {"admin", "manager"}:
+        raise HTTPException(403, "Teachers can export reports for their assigned lessons.")
+    from openpyxl import Workbook
+
+    data = dashboard(request, day)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Daily attendance"
+    sheet.append(["Student ID", "Student", "Grade", "Arrival", "Status"])
+    for row in data["rows"]:
+        sheet.append([row[key] for key in ("id", "name", "grade", "arrival", "status")])
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+    output = io.BytesIO()
+    book.save(output)
+    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename=attendance-{data['day']}.xlsx"})
+

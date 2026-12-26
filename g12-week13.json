@@ -1,0 +1,110 @@
+{
+  "12-4 M": [
+    [
+      "1-2|Math|",
+      "3|English|",
+      "4|Activities|",
+      "5|Arabic|",
+      "6|Religion|",
+      "7-8|Mechanics Lab|",
+      "9-11|Physics|"
+    ],
+    [
+      "1-2|Deutsch & French|",
+      "3|P.E.|",
+      "4|Citizenship|",
+      "5-6|Chemistry|",
+      "7-8|Math|"
+    ],
+    [
+      "1-2|Chemistry|",
+      "3-4|Arabic|",
+      "5-6|Physics|",
+      "7-8|Math|"
+    ],
+    [
+      "1-2|Mechanics|",
+      "3-4|Arabic|",
+      "5-6|English|",
+      "7-8|Chemistry|",
+      "9|Religion|"
+    ],
+    [
+      "1-2|English|",
+      "3-4|Physics|",
+      "5-6|Math|"
+    ]
+  ],
+  "12/5 S": [
+    [
+      "1-2|English|",
+      "3-4|Physics|",
+      "5-6|Earth Science|",
+      "7-8|Arabic|",
+      "9-10|Biology|"
+    ],
+    [
+      "1-2|Deutsch & French|",
+      "3|Activities|",
+      "4|P.E.|",
+      "5-6|Chemistry|",
+      "7-8|English|"
+    ],
+    [
+      "1-2|Chemistry|",
+      "3-4|Physics|",
+      "5-6|Biology|",
+      "7|English|",
+      "8|Citizenship|"
+    ],
+    [
+      "1|Arabic|",
+      "2|Religion|",
+      "3-4|Biology|",
+      "5-6|Earth Science|",
+      "7-8|Chemistry|",
+      "9|Religion|"
+    ],
+    [
+      "1-2|Biology|",
+      "3-4|Arabic|",
+      "5-6|Physics|"
+    ]
+  ],
+  "12/6 S": [
+    [
+      "1-2|Arabic|",
+      "3-4|Physics|",
+      "5-6|Biology|",
+      "7-8|Chemistry|",
+      "9|English|",
+      "10-11|P.E.|"
+    ],
+    [
+      "1-2|Deutsch & French|",
+      "3|Citizenship|",
+      "4|Activities|",
+      "5-6|Biology Lab|",
+      "7-8|Chemistry|"
+    ],
+    [
+      "1-2|Biology|",
+      "3-4|English|",
+      "5-6|Chemistry|",
+      "7|Arabic|",
+      "8|Religion|"
+    ],
+    [
+      "1-2|Earth Science|",
+      "3-4|English|",
+      "5-6|Physics|",
+      "7-8|Arabic|",
+      "9|Religion|"
+    ],
+    [
+      "1-2|Earth Science|",
+      "3-4|Physics|",
+      "5-6|Biology|"
+    ]
+  ]
+}
