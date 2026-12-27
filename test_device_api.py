@@ -245,10 +245,10 @@ class DeviceApiTests(unittest.TestCase):
             self.assertEqual(client.post('/api/activate',json={'username':'wrong@example.test','password':'parent-password','token':token}).status_code,400)
             self.assertEqual(client.post('/api/activate',json={'username':invite['email'],'password':'parent-password','token':token}).status_code,200)
             self.assertEqual(client.post('/api/invitations',json={**invite,'email':'other@example.test'}).status_code,409)
-            with patch.object(api,'send_invitation') as send:
-                response=client.post('/api/invitations',json={**invite,'scope':'s2','email':'parent2@example.test','delivery':'email'})
-                self.assertEqual(response.status_code,200,response.text)
-                self.assertEqual(send.call_args.args[2],'Other class')
+            self.assertEqual(client.post('/api/invitations',json={**invite,'scope':'s2','email':'parent2@example.test','delivery':'email'}).status_code,422)
+            response=client.post('/api/invitations',json={'scope':'s2','email':'parent2@example.test','role':'parent'})
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertIn('#invite=',response.json()['invite_url'])
         arrival=api.utc_iso(self.detected)
         day=api.school_day(arrival)
         with api.database() as db:
@@ -304,6 +304,32 @@ class DeviceApiTests(unittest.TestCase):
             with api.database() as db:
                 self.assertIsNone(db.execute('SELECT guardian FROM students WHERE id=?',('s3',)).fetchone()[0])
                 self.assertEqual(db.execute('SELECT guardian FROM students WHERE id=?',('s1',)).fetchone()[0],other)
+
+    def test_prepared_invitation_and_password_reset_are_shareable_links(self):
+        api,client=self.api,self.client
+        email='draft-link@example.test'
+        self.assertEqual(client.post('/api/login',json={'username':'admin','password':'test-admin-password'}).status_code,200)
+        with api.database() as db:
+            db.execute("INSERT INTO invite_drafts(id,name,role,scope,email) VALUES(?,?,?,?,?)",
+                       ('link-only-test','First','student','s1',email))
+        with patch.object(api,'PUBLIC_ORIGIN','http://testserver'):
+            response=client.post('/api/invite-drafts/link-only-test/link')
+            self.assertEqual(response.status_code,200,response.text)
+            token=response.json()['invite_url'].split('#invite=')[1]
+            self.assertEqual(next(row for row in client.get('/api/invite-drafts').json() if row['id']=='link-only-test')['status'],'Link created')
+            self.assertEqual(client.post('/api/activate',json={'username':email,'password':'student-password','token':token}).status_code,200)
+            self.assertEqual(client.post('/api/accounts/admin/reset-link').status_code,400)
+            with TestClient(api.app) as student:
+                self.assertEqual(student.post('/api/login',json={'username':email,'password':'student-password'}).status_code,200)
+                self.assertEqual(student.post('/api/accounts/'+email+'/reset-link').status_code,403)
+            result=client.post('/api/accounts/'+email+'/reset-link')
+            self.assertEqual(result.status_code,200,result.text)
+            reset=result.json()['reset_url'].split('#reset=')[1]
+            payload={'username':email,'password':'new-student-password','token':reset}
+            self.assertEqual(client.post('/api/password-reset/complete',json=payload).status_code,200)
+            self.assertEqual(client.post('/api/password-reset/complete',json=payload).status_code,400)
+            with TestClient(api.app) as student:
+                self.assertEqual(student.post('/api/login',json={'username':email,'password':'new-student-password'}).status_code,200)
 
 
 class AdminConfigTests(unittest.TestCase):

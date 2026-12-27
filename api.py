@@ -10,9 +10,6 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import secrets
 import sqlite3
-import smtplib
-import ssl
-from email.message import EmailMessage
 from urllib.parse import urlsplit
 from typing import Literal
 from threading import Lock
@@ -361,7 +358,7 @@ class InvitationRequest(BaseModel):
     role: Literal["manager", "teacher", "student", "parent"] = "parent"
     subjects: str = Field(default="",max_length=400)
     scope: str = Field(default="", max_length=100)
-    delivery: Literal["email", "link"] = "email"
+    delivery: Literal["link"] = "link"
 
 
 class Activation(Login):
@@ -372,37 +369,12 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def send_email(email, subject, body):
-    host = os.environ.get("LIVETRACE_SMTP_HOST")
-    sender = os.environ.get("LIVETRACE_SMTP_FROM")
-    username = os.environ.get("LIVETRACE_SMTP_USER")
-    password = os.environ.get("LIVETRACE_SMTP_PASSWORD")
-    if not all((PUBLIC_ORIGIN, host, sender, username, password)):
-        raise HTTPException(503, "Set the public HTTPS URL and administrator SMTP settings first.")
-    message = EmailMessage()
-    message["To"] = email
-    message["From"] = sender
-    message["Subject"] = subject
-    message.set_content(body)
-    try:
-        with smtplib.SMTP(host, int(os.environ.get("LIVETRACE_SMTP_PORT", "587")), timeout=12) as client:
-            client.starttls(context=ssl.create_default_context())
-            client.login(username, password)
-            client.send_message(message)
-    except (smtplib.SMTPException, OSError, ValueError):
-        raise HTTPException(502, "The email provider could not send the invitation.")
-
-
-def send_invitation(email, token, student_name=None):
-    context = f"Parent account for {student_name}.\n" if student_name else ""
-    send_email(email, "Your Live Trace invitation",
-               context + f"Activate your Live Trace account: {PUBLIC_ORIGIN}/#invite={token}\n"
-               "This invitation expires in 24 hours and is valid once.")
-
-
-@app.post("/api/password-reset")
-def request_password_reset(data: InvitationRequest):
-    email = data.email.strip().lower()
+@app.post("/api/accounts/{username}/reset-link")
+def create_password_reset_link(username: str, request: Request):
+    account(request, True)
+    if not PUBLIC_ORIGIN:
+        raise HTTPException(503, "Configure the public URL before creating reset links.")
+    email = username.strip().lower()
     now = datetime.now(timezone.utc)
     token = secrets.token_urlsafe(32)
     digest = token_hash(token)
@@ -410,21 +382,11 @@ def request_password_reset(data: InvitationRequest):
         db.execute("BEGIN IMMEDIATE")
         if not db.execute("SELECT 1 FROM accounts WHERE username=? AND enabled=1 AND role!='admin'",
                           (email,)).fetchone():
-            return {}
-        if db.execute("SELECT 1 FROM password_resets WHERE email=? AND expires>?",
-                      (email, (now + timedelta(minutes=28)).isoformat())).fetchone():
-            return {}
+            raise HTTPException(400, "An active non-administrator account is required.")
         db.execute("DELETE FROM password_resets WHERE email=? OR expires<=?", (email, now.isoformat()))
         db.execute("INSERT INTO password_resets VALUES(?,?,?)",
                    (digest, email, (now + timedelta(minutes=30)).isoformat()))
-    try:
-        send_email(email, "Reset your Live Trace password",
-                   f"Choose a new password: {PUBLIC_ORIGIN}/#reset={token}\n"
-                   "This one-time link expires in 30 minutes.")
-    except HTTPException:
-        with database() as db:
-            db.execute("DELETE FROM password_resets WHERE token_hash=?", (digest,))
-    return {}
+    return {"email": email, "reset_url": f"{PUBLIC_ORIGIN}/#reset={token}"}
 
 
 @app.post("/api/password-reset/complete")
@@ -473,27 +435,7 @@ def invite(data: InvitationRequest, request: Request):
         subjects=normalize_subjects(data.role,data.subjects)
         db.execute("INSERT INTO invitations(token_hash,email,expires,role,scope,subjects) VALUES(?,?,?,?,?,?)",
                    (token_hash(token),email,expires,data.role,scope,subjects))
-    if data.delivery == "link":
-        return {"expires":expires, "email":email, "invite_url":f"{PUBLIC_ORIGIN}/#invite={token}"}
-    try:
-        send_invitation(email, token, child["name"] if child else None)
-    except HTTPException:
-        with database() as db:
-            db.execute("DELETE FROM invitations WHERE token_hash=? AND used IS NULL", (token_hash(token),))
-        raise
-    return {"expires":expires, "email":email}
-
-
-@app.post("/api/accounts/{username}/send-sign-in")
-def send_existing_sign_in(username: str, request: Request):
-    account(request,True)
-    with database() as db:
-        user=db.execute("SELECT username FROM accounts WHERE username=? AND enabled=1",(username,)).fetchone()
-    if not user or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",username) or username.endswith(".test"):
-        raise HTTPException(400,"An active account with a real email is required.")
-    send_email(username,"Your Live Trace sign-in link",
-               f"Open Live Trace: {PUBLIC_ORIGIN}/\nSign in with your existing email and password.")
-    return {"email":username}
+    return {"expires":expires, "email":email, "invite_url":f"{PUBLIC_ORIGIN}/#invite={token}"}
 
 
 @app.get("/api/invite-drafts")
@@ -503,7 +445,7 @@ def invitation_drafts(request: Request):
         rows=db.execute("""
             SELECT d.*, CASE WHEN a.username IS NOT NULL AND a.role=d.role AND a.scope=d.scope
                 THEN 'Activated'
-                WHEN d.sent_at IS NOT NULL THEN 'Sent' ELSE 'Draft' END AS status
+                WHEN d.sent_at IS NOT NULL THEN 'Link created' ELSE 'Draft' END AS status
             FROM invite_drafts d LEFT JOIN accounts a ON a.username=d.email
             ORDER BY d.role,d.name
         """).fetchall()
@@ -525,18 +467,18 @@ def save_invite_draft(draft_id: str, data: DraftEmail, request: Request):
         if not draft:
             raise HTTPException(404,"Draft not found.")
         if draft["sent_at"] and draft["email"] != email:
-            raise HTTPException(409,"A sent invitation cannot be reassigned here.")
+            raise HTTPException(409,"A created invitation cannot be reassigned here.")
         db.execute("UPDATE invite_drafts SET email=? WHERE id=?",(email,draft_id))
     return {}
 
 
-@app.post("/api/invite-drafts/{draft_id}/send")
-def send_invite_draft(draft_id: str, request: Request):
+@app.post("/api/invite-drafts/{draft_id}/link")
+def create_draft_link(draft_id: str, request: Request):
     account(request,True)
     with database() as db:
         draft=db.execute("SELECT * FROM invite_drafts WHERE id=?",(draft_id,)).fetchone()
     if not draft or not draft["email"]:
-        raise HTTPException(400,"Save the recipient email before sending.")
+        raise HTTPException(400,"Save the recipient email before creating a link.")
     result=invite(InvitationRequest(email=draft["email"],role=draft["role"],scope=draft["scope"],subjects=draft["subjects"]),request)
     with database() as db:
         db.execute("UPDATE invite_drafts SET sent_at=? WHERE id=? AND email=?",
